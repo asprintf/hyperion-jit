@@ -454,6 +454,7 @@ AC_DISABLE_STATIC()                     # (forces libtool to build shared
 #
 # -----------------------------------------------------------------------------
 
+AC_PROG_CXX()                           # (only used by --enable-jit)
 AC_PROG_LIBTOOL()                       # (we build libtool for ourselves)
 
 
@@ -2366,6 +2367,37 @@ AC_ARG_ENABLE( debug,
     [hc_cv_opt_debug=no]
 )
 
+AC_ARG_ENABLE( jit,
+
+    AC_HELP_STRING( [--enable-jit],
+
+        [build the EXPERIMENTAL asmjit block JIT (x86-64 only; needs a C++20
+         compiler and asmjit, see --with-asmjit). At run time it is used only
+         when the environment variable HERCULES_JIT=1 is set.]
+    ),
+    [
+        case "${enableval}" in
+        yes) hc_cv_opt_jit=yes                        ;;
+        no)  hc_cv_opt_jit=no                         ;;
+        *)   AC_MSG_RESULT( [ERROR: invalid 'jit' option] )
+             hc_error=yes
+             ;;
+        esac
+    ],
+    [hc_cv_opt_jit=no]
+)
+
+AC_ARG_WITH( asmjit,
+
+    AC_HELP_STRING( [--with-asmjit=DIR],
+
+        [asmjit install prefix holding include/asmjit and lib/libasmjit.a
+         (a static, position independent build); default /usr/local]
+    ),
+    [hc_cv_asmjit_dir="${withval}"],
+    [hc_cv_asmjit_dir=/usr/local]
+)
+
 AC_ARG_ENABLE( optimization,
 
     AC_HELP_STRING( [--enable-optimization=yes|no|FLAGS],
@@ -3169,6 +3201,20 @@ if test "x$hc_cv_hercifc_groupname" != "x"; then
 fi
 
 AM_CONDITIONAL( BUILD_APPLE_M1,      [ test "$hc_cv_build_apple_m1"   = "yes" ] )
+
+AM_CONDITIONAL( BUILD_HJIT,          [ test "$hc_cv_opt_jit"          = "yes" ] )
+
+if test "$hc_cv_opt_jit" = "yes"; then
+    if test ! -f "${hc_cv_asmjit_dir}/include/asmjit/x86.h" ||
+       test ! -f "${hc_cv_asmjit_dir}/lib/libasmjit.a"; then
+        AC_MSG_ERROR( [--enable-jit: asmjit not found under ${hc_cv_asmjit_dir} (use --with-asmjit=DIR)] )
+    fi
+    AC_DEFINE( [ENABLE_HJIT], [1], [Define to build the experimental asmjit block JIT] )
+    ASMJIT_CPPFLAGS="-I${hc_cv_asmjit_dir}/include -DASMJIT_STATIC"
+    ASMJIT_LIBS="${hc_cv_asmjit_dir}/lib/libasmjit.a -lstdc++"
+    AC_SUBST([ASMJIT_CPPFLAGS])
+    AC_SUBST([ASMJIT_LIBS])
+fi
 
 ###############################################################################
 #                       External Packages support

@@ -1638,6 +1638,13 @@ do {                                                                  \
 
 #if defined( FEATURE_PER_ZERO_ADDRESS_DETECTION_FACILITY )
 
+  // All of these only test EN_IC_PER first: per3_zero() does nothing
+  // unless PER is active (EN_IC_PER_ZEROADDR implies EN_IC_PER), and
+  // the checker functions have no other side effects, so skipping the
+  // call when PER is off is exactly equivalent. Without this guard the
+  // (out-of-line) checker ran for every RX/RS instruction: ~3% of the
+  // time of a z/OS boot.
+
   // The CHECK macros are designed for instructions where the operand
   // address is specified in a register but the operand length is not
   // (or is otherwise implied, perhaps by a function code in another
@@ -1647,10 +1654,10 @@ do {                                                                  \
   // register holding the address of the operand is zero or not.
 
   #define PER_ZEROADDR_CHECK(   _regs,  _r1 )                         \
-   ARCH_DEP( per3_zero_check )((_regs),(_r1))
+   ( EN_IC_PER( _regs ) ? ARCH_DEP( per3_zero_check )((_regs),(_r1)) : (void) 0 )
 
   #define PER_ZEROADDR_CHECK2(   _regs,  _r1,  _r2 )                  \
-   ARCH_DEP( per3_zero_check2 )((_regs),(_r1),(_r2))
+   ( EN_IC_PER( _regs ) ? ARCH_DEP( per3_zero_check2 )((_regs),(_r1),(_r2)) : (void) 0 )
 
   // The LCHECK macros are designed for RR and RRE and similar format
   // type instructions where a PER Zero-Address event does NOT occur
@@ -1659,10 +1666,10 @@ do {                                                                  \
   // that all 32 (or 64) bits of the length register are checked.
 
   #define PER_ZEROADDR_LCHECK(   _regs,  _r1,  _l1 )                  \
-   ARCH_DEP( per3_zero_lcheck )((_regs),(_r1),(_l1))
+   ( EN_IC_PER( _regs ) ? ARCH_DEP( per3_zero_lcheck )((_regs),(_r1),(_l1)) : (void) 0 )
 
   #define PER_ZEROADDR_LCHECK2(   _regs,  _r1,  _l1,  _r2,  _l2 )     \
-   ARCH_DEP( per3_zero_lcheck2 )((_regs),(_r1),(_l1),(_r2),(_l2))
+   ( EN_IC_PER( _regs ) ? ARCH_DEP( per3_zero_lcheck2 )((_regs),(_r1),(_l1),(_r2),(_l2)) : (void) 0 )
 
   // The L24CHECK macros are identical to the LCHECK macros except
   // for the operand length check: instead of checking all 32 or 64
@@ -1672,10 +1679,10 @@ do {                                                                  \
   // similar type instructions.
 
   #define PER_ZEROADDR_L24CHECK(   _regs,  _r1,  _l1 )                \
-   ARCH_DEP( per3_zero_l24check )((_regs),(_r1),(_l1))
+   ( EN_IC_PER( _regs ) ? ARCH_DEP( per3_zero_l24check )((_regs),(_r1),(_l1)) : (void) 0 )
 
   #define PER_ZEROADDR_L24CHECK2(   _regs,  _r1,  _l1,  _r2,  _l2 )   \
-   ARCH_DEP( per3_zero_l24check2 )((_regs),(_r1),(_l1),(_r2),(_l2))
+   ( EN_IC_PER( _regs ) ? ARCH_DEP( per3_zero_l24check2 )((_regs),(_r1),(_l1),(_r2),(_l2)) : (void) 0 )
 
   // The XCHECK macros are designed for RS/RX/S and similar format
   // type instructions where a PER Zero-Address event does NOT occur
@@ -1685,10 +1692,10 @@ do {                                                                  \
   // Address Detection does not apply for that register.
 
   #define PER_ZEROADDR_XCHECK(   _regs,  _b1 )                        \
-   ARCH_DEP( per3_zero_xcheck )((_regs),(_b1))
+   ( EN_IC_PER( _regs ) ? ARCH_DEP( per3_zero_xcheck )((_regs),(_b1)) : (void) 0 )
 
   #define PER_ZEROADDR_XCHECK2(   _regs,  _x2,  _b2 )                 \
-   ARCH_DEP( per3_zero_xcheck2 )((_regs),(_x2),(_b2))
+   ( EN_IC_PER( _regs ) ? ARCH_DEP( per3_zero_xcheck2 )((_regs),(_x2),(_b2)) : (void) 0 )
 
 #else
 

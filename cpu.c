@@ -72,6 +72,74 @@
 #endif
 
 /*-------------------------------------------------------------------*/
+/* Experimental block JIT (configure --enable-jit). Off unless the   */
+/* environment variable HERCULES_JIT=1 is set when Hercules starts.  */
+/* Per-CPU state lives here (not in REGS: REGS gets memcpy'd on an   */
+/* architecture mode switch).                                        */
+/*-------------------------------------------------------------------*/
+#if defined( ENABLE_HJIT ) && !defined( HJIT_GLUE_ONCE )
+    #define   HJIT_GLUE_ONCE
+    #include "hjit.h"
+
+  static HJIT_CTX*  hjit_ctx[ MAX_CPU_ENGS ];
+  static int        hjit_mode = -1;     /* -1 not yet read, 0 off, 1 on */
+
+  /* JIT context for this CPU, or NULL if the JIT is not to be used */
+  static HJIT_CTX* hjit_get_ctx( REGS* regs )
+  {
+      HJIT_CTX*    ctx;
+      HJIT_LAYOUT  layout;
+
+      if (hjit_mode < 0)
+      {
+          const char* env = getenv( "HERCULES_JIT" );
+          hjit_mode = (env && env[0] == '1') ? 1 : 0;
+      }
+      if (!hjit_mode || !regs->host || regs != sysblk.regs[ regs->cpuad ])
+          return NULL;
+
+      if ((ctx = hjit_ctx[ regs->cpuad ]))
+          return ctx;
+
+      layout.off_ip  = offsetof( REGS, ip  );
+      layout.off_aie = offsetof( REGS, aie );
+    #if defined( _FEATURE_073_TRANSACT_EXEC_FACILITY )
+      layout.off_txf_tnd = offsetof( REGS, txf_tnd );
+    #else
+      layout.off_txf_tnd = HJIT_NO_OFFSET;
+    #endif
+
+      if ((ctx = hjit_create( &layout )))
+          logmsg( "HJIT: experimental JIT enabled on CPU %02X\n", regs->cpuad );
+      else
+          logmsg( "HJIT: CPU %02X: JIT init failed, interpreting\n", regs->cpuad );
+
+      hjit_ctx[ regs->cpuad ] = ctx;
+      return ctx;
+  }
+
+  /* Print statistics and free the context of a CPU going away */
+  static void hjit_release_cpu( int cpu )
+  {
+      HJIT_CTX* ctx = hjit_ctx[ cpu ];
+      if (!ctx)
+          return;
+      logmsg( "HJIT: CPU %02X: compiled %"PRIu64" blocks (%"PRIu64" insts),"
+              " %"PRIu64" fails, %"PRIu64" stale, %"PRIu64" evicted,"
+              " %"PRIu64" flushes\n",
+              cpu, ctx->stats.compiled, ctx->stats.compiled_insts,
+              ctx->stats.failed, ctx->stats.stale, ctx->stats.evicted,
+              ctx->stats.flushes );
+      logmsg( "HJIT: CPU %02X: %"PRIu64" block runs, %"PRIu64" insts in"
+              " blocks, %"PRIu64" interpreted in hjit loop\n",
+              cpu, ctx->stats.block_runs, ctx->stats.block_insts,
+              ctx->stats.interp_insts );
+      hjit_ctx[ cpu ] = NULL;
+      hjit_destroy( ctx );
+  }
+#endif /* defined( ENABLE_HJIT ) && !defined( HJIT_GLUE_ONCE ) */
+
+/*-------------------------------------------------------------------*/
 /* Put all the CPUs in the configuration in check-stop state         */
 /* Caller *MUST* hold INTLOCK!                                       */
 /*-------------------------------------------------------------------*/
@@ -1920,6 +1988,132 @@ cpustate_stopping:
 
 } /* process_interrupt */
 
+#if defined( ENABLE_HJIT )
+/*-------------------------------------------------------------------*/
+/* HJIT: does this instruction never fall through? (block ends)      */
+/* Only a heuristic to keep blocks short; correctness never depends  */
+/* on it since every block re-checks regs->ip after each call.       */
+/*-------------------------------------------------------------------*/
+static inline bool ARCH_DEP( hjit_ends_block )( const BYTE* ip )
+{
+    switch (ip[0])
+    {
+    case 0x07:  return (ip[1] & 0xF0) == 0xF0 && (ip[1] & 0x0F);  /* BCR 15,r */
+    case 0x47:  return (ip[1] & 0xF0) == 0xF0;                    /* BC 15    */
+    case 0x0A:  return true;                                      /* SVC      */
+    case 0xA7:  return ip[1] == 0xF4;                             /* BRC 15   */
+    case 0xC0:  return ip[1] == 0xF4;                             /* BRCL 15  */
+    default:    return false;
+    }
+}
+
+/*-------------------------------------------------------------------*/
+/* HJIT: compile the block starting at e->ip (caller: e->ip < aie)   */
+/*-------------------------------------------------------------------*/
+static void ARCH_DEP( hjit_build )( REGS* regs, const INSTR_FUNC* oct,
+                                    HJIT_CTX* ctx, HJIT_ENTRY* e )
+{
+    BYTE*          ips     [ HJIT_MAX_BLOCK_INSTS ];
+    U16            raw     [ HJIT_MAX_BLOCK_INSTS ];
+    HJIT_HANDLER   handlers[ HJIT_MAX_BLOCK_INSTS ];
+    BYTE           ilc     [ HJIT_MAX_BLOCK_INSTS ];
+    BYTE*          p   = (BYTE*) e->ip;
+    int            n   = 0;
+
+    /* Stay where the interpreter may fetch directly: p < aie means  */
+    /* the whole (max 6 byte) instruction is inside this page.       */
+    while (n < HJIT_MAX_BLOCK_INSTS && p < regs->aie)
+    {
+        ips[n]      = p;
+        memcpy( &raw[n], p, 2 );
+        handlers[n] = (HJIT_HANDLER) oct[ fetch_hw( p ) ];
+        ilc[n]      = ILC( p[0] );
+        n++;
+        if (ARCH_DEP( hjit_ends_block )( p ))
+            break;
+        p += ILC( p[0] );
+    }
+
+    e->fn    = n ? hjit_compile( ctx, n, ips, raw, handlers, ilc ) : NULL;
+    e->ninst = e->fn ? n : 0;
+    e->hits  = 0;
+}
+
+/*-------------------------------------------------------------------*/
+/* HJIT: replacement for the unrolled interpreter loop. Executes up  */
+/* to MAX_CPU_LOOPS instructions under exactly the same stop rules   */
+/* (regs->ip >= regs->aie, a transaction becoming active), running   */
+/* compiled blocks at branch targets and interpreting otherwise.     */
+/* Returns the number of instructions executed.                      */
+/*-------------------------------------------------------------------*/
+static int ARCH_DEP( hjit_run )( REGS* regs, const INSTR_FUNC* oct,
+                                 HJIT_CTX* ctx )
+{
+    int   n         = 0;
+    bool  candidate = true;     /* regs->ip is a possible block start */
+
+    if (ctx->oct != (const void*) oct)
+    {
+        hjit_flush( ctx );      /* other arch's handlers: start over  */
+        ctx->oct = (const void*) oct;
+    }
+
+    while (n < MAX_CPU_LOOPS)
+    {
+        BYTE*  ip = regs->ip;
+        BYTE   ilc;
+
+        if (ip >= regs->aie)
+            break;
+#if defined( FEATURE_073_TRANSACT_EXEC_FACILITY )
+        if (regs->txf_tnd)
+            break;
+#endif
+        if (candidate)
+        {
+            HJIT_ENTRY* e = hjit_slot( ctx, ip );
+
+            if (e->ip != ip)
+            {
+                if (e->fn)
+                    ctx->stats.evicted++;
+                hjit_drop( ctx, e );
+                e->ip   = ip;
+                e->hits = 1;
+            }
+            else if (e->fn)
+            {
+                int k = e->fn( regs );
+                if (k)
+                {
+                    ctx->stats.block_runs++;
+                    ctx->stats.block_insts += (U64) k;
+                    n += k;
+                    continue;           /* still a candidate */
+                }
+                ctx->stats.stale++;     /* first opcode changed */
+                hjit_drop( ctx, e );
+            }
+            else if (++e->hits >= HJIT_HOT_THRESHOLD)
+            {
+                ARCH_DEP( hjit_build )( regs, oct, ctx, e );
+                if (e->fn)
+                    continue;           /* run it right away */
+            }
+        }
+
+        /* Interpret one instruction; a non-sequential next ip means */
+        /* a branch (or interrupt etc.): next ip is a block start.   */
+        ilc = ILC( ip[0] );
+        EXECUTE_INSTRUCTION( oct, ip, regs );
+        ctx->stats.interp_insts++;
+        n++;
+        candidate = (regs->ip != ip + ilc);
+    }
+    return n;
+}
+#endif /* defined( ENABLE_HJIT ) */
+
 /*-------------------------------------------------------------------*/
 /* Run CPU                                                           */
 /*-------------------------------------------------------------------*/
@@ -1930,6 +2124,9 @@ register REGS   *regs;
 BYTE   *ip;
 int     i = 0;
 int     aswitch;
+#if defined( ENABLE_HJIT )
+HJIT_CTX* hjit = NULL;          /* (set once before the setjmp below) */
+#endif
 
     /* Assign new regs if not already assigned */
     regs = sysblk.regs[cpu] ?
@@ -2027,6 +2224,10 @@ int     aswitch;
     /* Get pointer to primary opcode table */
     current_opcode_table = regs->ARCH_DEP( runtime_opcode_xxxx );
 
+#if defined( ENABLE_HJIT )
+    hjit = hjit_get_ctx( regs );
+#endif
+
     /* Signal cpu has started */
     if(!aswitch)
         signal_condition (&sysblk.cpucond);
@@ -2098,6 +2299,16 @@ enter_fastest_no_txf_loop:
     regs->instcount++;
     UPDATE_SYSBLK_INSTCOUNT( 1 );
 
+#if defined( ENABLE_HJIT )
+    if (hjit)
+    {
+        int n = ARCH_DEP( hjit_run )( regs, current_opcode_table, hjit );
+        regs->instcount += n;
+        UPDATE_SYSBLK_INSTCOUNT( n );
+        i = 0;                  /* (nothing more to count below) */
+    }
+    else
+#endif
     for (i=0; i < MAX_CPU_LOOPS/2; i++)
     {
         UNROLLED_EXECUTE( current_opcode_table, regs );
@@ -2128,6 +2339,17 @@ enter_txf_faster_loop:
     regs->instcount++;
     UPDATE_SYSBLK_INSTCOUNT( 1 );
 
+#if defined( ENABLE_HJIT )
+    if (hjit && !regs->txf_tnd)
+    {
+        /* (stops as soon as a transaction becomes active) */
+        int n = ARCH_DEP( hjit_run )( regs, current_opcode_table, hjit );
+        regs->instcount += n;
+        UPDATE_SYSBLK_INSTCOUNT( n );
+        i = 0;                  /* (nothing more to count below) */
+    }
+    else
+#endif
     for (i=0; i < MAX_CPU_LOOPS/2; i++)
     {
         if (regs->txf_tnd)
@@ -2575,6 +2797,10 @@ static void *cpu_uninit (int cpu, REGS *regs)
         if (GUESTREGS)
             GUESTREGS = (regs == GUESTREGS) ?
                 NULL : cpu_uninit( cpu, GUESTREGS );
+
+#if defined( ENABLE_HJIT )
+        hjit_release_cpu( cpu );
+#endif
     }
 
     destroy_condition(&regs->intcond);

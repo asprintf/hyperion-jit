@@ -213,6 +213,23 @@ noinst_LTLIBRARIES  = $(HERCLIBS)
 lib_LTLIBRARIES     = $(HERCLIBS2)
 
 #------------------------------------------------------------------------------
+# Experimental asmjit block JIT (configure --enable-jit): a C++ convenience
+# library merged into libherc. Only hjit.cpp is C++; it includes no Hercules
+# headers (see hjit.h).
+#------------------------------------------------------------------------------
+
+if BUILD_HJIT
+noinst_LTLIBRARIES  += libhjit.la
+HJIT_LIBADD          = libhjit.la $(ASMJIT_LIBS)
+else
+HJIT_LIBADD          =
+endif
+
+libhjit_la_SOURCES   = hjit.cpp
+libhjit_la_CPPFLAGS  = $(ASMJIT_CPPFLAGS)
+libhjit_la_CXXFLAGS  = -std=c++20
+
+#------------------------------------------------------------------------------
 # The following causes the dynamic modules to not even get built
 # unless support for building dynamic modules exists on the build system
 #------------------------------------------------------------------------------
@@ -543,13 +560,18 @@ EXTRA_libherc_la_SOURCES = \
   $(extra_SRC)       \
   $(fthreads_SRC)
 
-libherc_la_LDFLAGS = $(LIB_LD_FLAGS)
+# -Bsymbolic-functions: calls between libherc's own functions (maddr_l,
+# Set_BEAR_Reg, ... from every instruction) bind directly instead of
+# through the PLT. Safe: HDL modules use their own symbol tables, not ELF
+# interposition. ~1% of a z/OS boot was PLT stubs.
+libherc_la_LDFLAGS = $(LIB_LD_FLAGS) -Wl,-Bsymbolic-functions
 
 libherc_la_LIBADD = \
   libhercs.la       \
   libhercu.la       \
   libherct.la       \
   libhercd.la       \
+  $(HJIT_LIBADD)    \
   $(extpkg_ldadd)   \
   $(ldadd)
 
