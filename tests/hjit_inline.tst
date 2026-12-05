@@ -1,0 +1,176 @@
+*Testcase hjit_inline: L/ST/LG/STG edge cases for the JIT's inline code
+#
+# Written for the experimental JIT (stage 3 inlines L, ST, LG, STG with
+# the TLB lookup), but it is a plain test: it must pass with the JIT off.
+# Every loop runs 100 times so the JIT (hot after 32 visits) compiles it
+# and then runs the compiled code many times. DAT is on, as under z/OS.
+#
+# Translation tables (as in hjit_bench_dat.tst): CR1 = 10000, segment 0
+# -> page table 11000, pages 0-F mapped 1:1.
+#
+# A  64-bit: L/ST with index+base; L/ST and LG/STG crossing a page
+#    (inline code must fall back); LG/STG with negative displacement.
+#  200  A7F90000      LGHI R15,0
+#  204  A7280064      LHI  R2,100
+#  208  A7693000      LGHI R6,X'3000'
+#  20C  A7790008      LGHI R7,8
+#  210  A7A94000      LGHI R10,X'4000'
+#  214  A7B96008      LGHI R11,X'6008'
+#  218  58576000  LA  L    R5,0(R7,R6)        3008
+#  21C  1A35          AR   R3,R5
+#  21E  A75A0003      AHI  R5,3
+#  222  50576000      ST   R5,0(R7,R6)
+#  226  58806FFE      L    R8,X'FFE'(,R6)     3FFE crosses
+#  22A  A78A0001      AHI  R8,1
+#  22E  50806FFE      ST   R8,X'FFE'(,R6)
+#  232  E390AFFC0004  LG   R9,X'FFC'(,R10)    4FFC crosses
+#  238  A79B0005      AGHI R9,5
+#  23C  E390AFFC0024  STG  R9,X'FFC'(,R10)
+#  242  E3C0BFF8FF04  LG   R12,-8(,R11)       6000
+#  248  A7CB0007      AGHI R12,7
+#  24C  E3C0BFF8FF24  STG  R12,-8(,R11)
+#  252  A726FFE3      BRCT R2,LA
+#
+# B  addressing-mode masks: 24-bit (R6 = FFFFFFFFFF003100 -> 3100) and
+#    31-bit (R4 = FFFFFFFF80003200 -> 3200), mode switched inside the loop
+#  256  A7280064      LHI  R2,100
+#  25A  C061FF003100  LGFI R6,X'FF003100'
+#  260  C04180003200  LGFI R4,X'80003200'
+#  266  010C      LB  SAM24
+#  268  58506000      L    R5,0(,R6)
+#  26C  A75A0001      AHI  R5,1
+#  270  50506000      ST   R5,0(,R6)
+#  274  E37060080004  LG   R7,8(,R6)
+#  27A  A77B0002      AGHI R7,2
+#  27E  E37060080024  STG  R7,8(,R6)
+#  284  010D          SAM31
+#  286  58504000      L    R5,0(,R4)
+#  28A  A75A0001      AHI  R5,1
+#  28E  50504000      ST   R5,0(,R4)
+#  292  010E          SAM64
+#  294  A726FFE9      BRCT R2,LB
+#
+# C  PTLB every iteration (TLB entries go stale: inline code must miss)
+#  298  A7280064      LHI  R2,100
+#  29C  A7693300      LGHI R6,X'3300'
+#  2A0  B20D0000  LC  PTLB
+#  2A4  58506000      L    R5,0(,R6)
+#  2A8  A75A0001      AHI  R5,1
+#  2AC  50506000      ST   R5,0(,R6)
+#  2B0  A726FFF8      BRCT R2,LC
+#
+# D  storage keys, PSW key 8: page 5 key 8 (hit), page 6 key 0 (fetch ok
+#    via 'fetchok', store -> protection), page 7 key 1 + fetch protection
+#    (fetch -> protection). The program-check handler at 800 counts in
+#    R15 and resumes: protection suppresses, the old PSW points past it.
+#  2B4  A7E95100      LGHI R14,X'5100'
+#  2B8  A7D96100      LGHI R13,X'6100'
+#  2BC  A7497000      LGHI R4,X'7000'
+#  2C0  A7180080      LHI  R1,X'80'
+#  2C4  B22B001E      SSKE R1,R14
+#  2C8  A7180018      LHI  R1,X'18'
+#  2CC  B22B0014      SSKE R1,R4
+#  2D0  A7990000      LGHI R9,0
+#  2D4  A7C90000      LGHI R12,0
+#  2D8  A7280064      LHI  R2,100
+#  2DC  B20A0080      SPKA X'80'
+#  2E0  5850E000  LD  L    R5,0(,R14)
+#  2E4  A75A0001      AHI  R5,1
+#  2E8  5050E000      ST   R5,0(,R14)
+#  2EC  5880D000      L    R8,0(,R13)
+#  2F0  1AC8          AR   R12,R8
+#  2F2  5080D004      ST   R8,4(,R13)       protection
+#  2F6  58904000      L    R9,0(,R4)        protection
+#  2FA  A726FFF3      BRCT R2,LD
+#  2FE  B20A0000      SPKA 0
+#
+# E  self-modifying code: each pass flips the displacement of the L at
+#    TGT between 000 and 004 (the inline code bakes it in)
+#  302  A7280064      LHI  R2,100
+#  306  A7693400      LGHI R6,X'3400'
+#  30A  C01158506000  LGFI R1,X'58506000'
+#  310  C0A000000008  LARL R10,TGT
+#  316  C01700000004 LE XILF R1,4
+#  31C  5010A000      ST   R1,0(,R10)
+#  320  58506000 TGT  L    R5,0(,R6)
+#  324  1A05          AR   R0,R5
+#  326  A726FFF8      BRCT R2,LE
+#  32A  B2B20900      LPSWE X'900'        disabled wait, done
+#
+#  800  A7FB0001      AGHI R15,1           program-check handler
+#  804  B2B20150      LPSWE X'150'         resume (program old PSW)
+#
+sysclear
+archlvl z
+r    10000=0000000000011000
+r    11000=0000000000000000000000000000100000000000000020000000000000003000
+r    11020=0000000000004000000000000000500000000000000060000000000000007000
+r    11040=00000000000080000000000000009000000000000000A000000000000000B000
+r    11060=000000000000C000000000000000D000000000000000E000000000000000F000
+cr   1=0000000000010000
+# restart new PSW: DAT on, 64-bit, IA 200; program new PSW: DAT on, IA 800
+r    1A0=04000001800000000000000000000200
+r    1D0=04000001800000000000000000000800
+r    200=A7F90000A7280064A7693000A7790008
+r    210=A7A94000A7B9600858576000
+r    21C=1A35A75A000350576000
+r    226=58806FFEA78A000150806FFE
+r    232=E390AFFC0004A79B0005E390AFFC0024
+r    242=E3C0BFF8FF04A7CB0007E3C0BFF8FF24A726FFE3
+r    256=A7280064C061FF003100C04180003200
+r    266=010C58506000A75A000150506000
+r    274=E37060080004A77B0002E37060080024
+r    284=010D58504000A75A000150504000010EA726FFE9
+r    298=A7280064A7693300B20D000058506000A75A000150506000A726FFF8
+r    2B4=A7E95100A7D96100A7497000A7180080B22B001EA7180018B22B0014
+r    2D0=A7990000A7C90000A7280064B20A0080
+r    2E0=5850E000A75A00015050E0005880D0001AC85080D00458904000A726FFF3
+r    2FE=B20A0000
+r    302=A7280064A7693400C01158506000C0A000000008
+r    316=C017000000045010A000585060001A05A726FFF8B2B20900
+r    800=A7FB0001B2B20150
+r    900=00020001800000000000000000000000
+# data
+r    3008=00000001
+r    3FFE=00000010
+r    4FFC=0000000000000020
+r    6000=0000000000000030
+r    6100=0000000711111111
+r    7000=22222222
+r    3400=0000000100000002
+# 200 protection exceptions (section D), handled by the test itself
+*Program 0004
+runtest 1.0
+*Compare
+gpr
+*Gpr 0 0000000000000096
+*Gpr 1 0000000058506000
+*Gpr 3 0000000000003A66
+*Gpr 9 0000000000000000
+*Gpr 12 00000000000002BC
+*Gpr 15 00000000000000C8
+r 3008.4
+*Want "A: L/ST index+base" 0000012D
+r 3FFE.4
+*Want "A: L/ST page crossing" 00000074
+r 4FFC.4
+*Want "A: LG/STG page crossing, high" 00000000
+r 5000.4
+*Want "A: LG/STG page crossing, low" 00000214
+r 6000.8
+*Want "A: LG/STG negative displacement" 00000000 000002EC
+r 3100.4
+*Want "B: 24-bit L/ST" 00000064
+r 3108.8
+*Want "B: 24-bit LG/STG" 00000000 000000C8
+r 3200.4
+*Want "B: 31-bit L/ST" 00000064
+r 3300.4
+*Want "C: PTLB each pass" 00000064
+r 5100.4
+*Want "D: key 8 page" 00000064
+r 6104.4
+*Want "D: protected store suppressed" 11111111
+r 320.4
+*Want "E: final L at TGT" 58506000
+*Done

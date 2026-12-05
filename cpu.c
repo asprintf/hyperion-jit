@@ -101,6 +101,7 @@
       if ((ctx = hjit_ctx[ regs->cpuad ]))
           return ctx;
 
+      memset( &layout, 0, sizeof( layout ));
       layout.off_ip  = offsetof( REGS, ip  );
       layout.off_aie = offsetof( REGS, aie );
     #if defined( _FEATURE_073_TRANSACT_EXEC_FACILITY )
@@ -109,8 +110,50 @@
       layout.off_txf_tnd = HJIT_NO_OFFSET;
     #endif
 
+      /* Stage 3 inline loads/stores (z/Arch only, see hjit_build).  */
+      /* HERCULES_JIT_INLINE=0 turns them off for comparisons.       */
+      {
+          const char* inl = getenv( "HERCULES_JIT_INLINE" );
+          REGS*       t;
+          size_t      i;
+
+          layout.off_gr          = offsetof( REGS, gr[0] );
+          layout.off_gr_l        = offsetof( REGS, GR_L( 0 ));
+          layout.off_amask       = offsetof( REGS, psw.amask.D );
+          layout.off_pkey        = offsetof( REGS, psw.pkey );
+          layout.off_ilc         = offsetof( REGS, psw.ilc );
+          layout.off_aea_ar      = offsetof( REGS, aea_ar_struct[0] );
+          layout.off_aea_common  = offsetof( REGS, aea_common_struct[0] );
+          layout.off_cr          = offsetof( REGS, cr_struct[0] );
+          layout.off_tlbid       = offsetof( REGS, tlbID );
+          layout.off_tlb_asd     = offsetof( REGS, tlb.asd[0] );
+          layout.off_tlb_vaddr   = offsetof( REGS, tlb.vaddr[0] );
+          layout.off_tlb_main    = offsetof( REGS, tlb.main[0] );
+          layout.off_tlb_skey    = offsetof( REGS, tlb.skey[0] );
+          layout.off_tlb_common  = offsetof( REGS, tlb.common[0] );
+          layout.off_tlb_acc     = offsetof( REGS, tlb.acc[0] );
+          layout.off_tlb_fetchok = offsetof( REGS, tlb.fetchok[0] );
+
+          /* 'permode' is a bit-field: find its byte and bit */
+          if ((t = calloc( 1, sizeof( REGS ))))
+          {
+              t->permode = 1;
+              for (i = 0; i < sizeof( REGS ); i++)
+                  if (((BYTE*) t)[i])
+                  {
+                      layout.off_permode  = i;
+                      layout.permode_mask = ((BYTE*) t)[i];
+                      break;
+                  }
+              free( t );
+          }
+          layout.inline_ok = layout.permode_mask
+                          && !(inl && inl[0] == '0');
+      }
+
       if ((ctx = hjit_create( &layout )))
-          logmsg( "HJIT: experimental JIT enabled on CPU %02X\n", regs->cpuad );
+          logmsg( "HJIT: experimental JIT enabled on CPU %02X%s\n", regs->cpuad,
+                  layout.inline_ok ? " (inline loads/stores)" : "" );
       else
           logmsg( "HJIT: CPU %02X: JIT init failed, interpreting\n", regs->cpuad );
 
@@ -131,9 +174,11 @@
               ctx->stats.failed, ctx->stats.stale, ctx->stats.evicted,
               ctx->stats.flushes );
       logmsg( "HJIT: CPU %02X: %"PRIu64" block runs, %"PRIu64" insts in"
-              " blocks, %"PRIu64" interpreted in hjit loop\n",
+              " blocks, %"PRIu64" interpreted in hjit loop, %"PRIu64
+              " compiled inline, %"PRIu64" inline fallbacks\n",
               cpu, ctx->stats.block_runs, ctx->stats.block_insts,
-              ctx->stats.interp_insts );
+              ctx->stats.interp_insts, ctx->stats.inlined,
+              ctx->stats.inline_slow );
       hjit_ctx[ cpu ] = NULL;
       hjit_destroy( ctx );
   }
@@ -2008,6 +2053,56 @@ static inline bool ARCH_DEP( hjit_ends_block )( const BYTE* ip )
 }
 
 /*-------------------------------------------------------------------*/
+/* HJIT: can this instruction be generated inline? (z/Arch only)     */
+/* See emit_inline_mem in hjit.cpp for what the inline code does.    */
+/*-------------------------------------------------------------------*/
+static inline void ARCH_DEP( hjit_decode_inline )( const BYTE* ip,
+                                                   HJIT_INLINE* in )
+{
+    memset( in, 0, sizeof( *in ));
+#if ARCH_IDX == ARCH_900_IDX
+    /* The backend hard-codes these; make sure they still hold */
+    static_assert( TLB_PAGESHIFT      == HJIT_Z_TLB_SHIFT,      "TLB" );
+    static_assert( TLB_MASK           == HJIT_Z_TLB_MASK,       "TLB" );
+    static_assert( TLBID_PAGEMASK     == HJIT_Z_TLBID_PAGEMASK, "TLB" );
+    static_assert( PAGEFRAME_BYTEMASK == HJIT_Z_PAGE_BYTEMASK,  "page" );
+    static_assert( ACC_READ  == HJIT_ACC_READ  && ACCTYPE_READ  == ACC_READ,  "acc" );
+    static_assert( ACC_WRITE == HJIT_ACC_WRITE && ACCTYPE_WRITE == ACC_WRITE, "acc" );
+    static_assert( USE_ARMODE > 15, "arn" );
+    static_assert( sizeof( ((REGS*)0)->aea_ar_struct[0] ) == 4, "aea_ar" );
+    static_assert( sizeof( ((REGS*)0)->tlbID ) == 4, "tlbID" );
+
+    switch (ip[0])
+    {
+    case 0x58:  in->op = HJIT_OP_L;   break;
+    case 0x50:  in->op = HJIT_OP_ST;  break;
+    case 0xE3:
+        if      (ip[5] == 0x04) in->op = HJIT_OP_LG;
+        else if (ip[5] == 0x24) in->op = HJIT_OP_STG;
+        else return;
+        break;
+    default:
+        return;
+    }
+    in->r1 = ip[1] >> 4;
+    in->x2 = ip[1] & 0x0F;
+    in->b2 = ip[2] >> 4;
+    in->disp = ((ip[2] & 0x0F) << 8) | ip[3];
+    if (ip[0] == 0xE3)
+    {
+        /* RXY: 20-bit signed displacement, DH in byte 4 */
+        int32_t d = in->disp | ((int32_t) ip[4] << 12);
+        if (d & 0x80000)
+            d |= (int32_t) 0xFFF00000;
+        in->disp = d;
+    }
+    memcpy( in->bytes, ip, ILC( ip[0] ));
+#else
+    UNREFERENCED( ip );
+#endif
+}
+
+/*-------------------------------------------------------------------*/
 /* HJIT: compile the block starting at e->ip (caller: e->ip < aie)   */
 /*-------------------------------------------------------------------*/
 static void ARCH_DEP( hjit_build )( REGS* regs, const INSTR_FUNC* oct,
@@ -2017,6 +2112,7 @@ static void ARCH_DEP( hjit_build )( REGS* regs, const INSTR_FUNC* oct,
     U16            raw     [ HJIT_MAX_BLOCK_INSTS ];
     HJIT_HANDLER   handlers[ HJIT_MAX_BLOCK_INSTS ];
     BYTE           ilc     [ HJIT_MAX_BLOCK_INSTS ];
+    HJIT_INLINE    inl     [ HJIT_MAX_BLOCK_INSTS ];
     BYTE*          p   = (BYTE*) e->ip;
     int            n   = 0;
 
@@ -2028,13 +2124,14 @@ static void ARCH_DEP( hjit_build )( REGS* regs, const INSTR_FUNC* oct,
         memcpy( &raw[n], p, 2 );
         handlers[n] = (HJIT_HANDLER) oct[ fetch_hw( p ) ];
         ilc[n]      = ILC( p[0] );
+        ARCH_DEP( hjit_decode_inline )( p, &inl[n] );
         n++;
         if (ARCH_DEP( hjit_ends_block )( p ))
             break;
         p += ILC( p[0] );
     }
 
-    e->fn    = n ? hjit_compile( ctx, n, ips, raw, handlers, ilc ) : NULL;
+    e->fn    = n ? hjit_compile( ctx, n, ips, raw, handlers, ilc, inl ) : NULL;
     e->ninst = e->fn ? n : 0;
     e->hits  = 0;
 }

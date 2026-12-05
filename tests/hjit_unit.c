@@ -53,7 +53,7 @@ int main( void )
     page[112]=0x1A; page[113]=0x12;     /* AR-ish   */
     for (int i = 0; i < 4; i++) memcpy( &raw[i], ips[i], 2 );
 
-    HJIT_BLOCK fn = hjit_compile( ctx, 4, ips, raw, hs, ilc );
+    HJIT_BLOCK fn = hjit_compile( ctx, 4, ips, raw, hs, ilc, NULL );
     CHECK( fn != NULL, "compile 4-instruction block" );
 
     FAKEREGS r;
@@ -110,11 +110,11 @@ int main( void )
     e->ip = page+100; e->fn = fn; e->ninst = 4;
     hjit_drop( ctx, e );
     CHECK( e->fn == NULL, "drop releases" );
-    fn = hjit_compile( ctx, 4, ips, raw, hs, ilc );
+    fn = hjit_compile( ctx, 4, ips, raw, hs, ilc, NULL );
     e->fn = fn;
     hjit_flush( ctx );
     CHECK( e->fn == NULL && ctx->stats.flushes == 1, "flush clears table" );
-    fn = hjit_compile( ctx, 4, ips, raw, hs, ilc );
+    fn = hjit_compile( ctx, 4, ips, raw, hs, ilc, NULL );
     memset( &r, 0, sizeof r ); r.ip = page+100; r.aie = page + 4096 - 5;
     CHECK( fn && fn( &r ) == 4, "compile works again after flush" );
 
