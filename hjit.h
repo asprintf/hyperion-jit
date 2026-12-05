@@ -31,9 +31,20 @@
 extern "C" {
 #endif
 
-#define HJIT_TABLE_BITS        14
+#define HJIT_TABLE_BITS        18     /* 256K slots, ~6 MB per CPU    */
 #define HJIT_TABLE_SIZE        (1u << HJIT_TABLE_BITS)
-#define HJIT_HOT_THRESHOLD     32     /* visits before compiling      */
+#define HJIT_HOT_THRESHOLD     1000   /* default visits before compile*/
+                                      /* (env HERCULES_JIT_HOT)       */
+#define HJIT_HEAT_BITS         16     /* visit counters: 64K x U16,   */
+#define HJIT_HEAT_SIZE         (1u << HJIT_HEAT_BITS) /* 128 KB: cache*/
+#define HJIT_HEAT_HOT          0xFFFF /* counter value: bucket is hot */
+#define HJIT_HEAT_DECAY        (1u << 24) /* halve counters after     */
+                                      /* this many instructions       */
+#define HJIT_SLOT_THRESHOLD    16     /* 2nd count in the block table */
+                                      /* once the heat bucket is hot  */
+#define HJIT_CREDIT_INIT       8      /* a compiled block survives    */
+#define HJIT_CREDIT_MAX        64     /* this many colliding visits;  */
+                                      /* each run of it earns one back*/
 #define HJIT_MAX_BLOCK_INSTS   32     /* instructions per block       */
 #define HJIT_NO_OFFSET         ((size_t) -1)
 
@@ -145,7 +156,9 @@ typedef struct HJIT_ENTRY
 {
     const unsigned char*  ip;     /* mainstor address of block start */
     HJIT_BLOCK            fn;     /* compiled code or NULL           */
-    uint32_t              hits;   /* visits while not compiled       */
+    uint32_t              hits;   /* not compiled: visits so far;    */
+                                  /* compiled: credit against        */
+                                  /* eviction (see hjit_run)         */
     uint32_t              ninst;  /* instructions in block           */
 }
 HJIT_ENTRY;
@@ -157,6 +170,7 @@ typedef struct HJIT_STATS
     uint64_t  failed;         /* compile failures                    */
     uint64_t  stale;          /* blocks dropped: opcode changed      */
     uint64_t  evicted;        /* blocks dropped: slot reused         */
+    uint64_t  collisions;     /* visits refused by a compiled block  */
     uint64_t  flushes;        /* full flushes                        */
     uint64_t  block_runs;     /* block executions                    */
     uint64_t  block_insts;    /* instructions executed in blocks     */
@@ -170,8 +184,11 @@ HJIT_STATS;
 typedef struct HJIT_CTX
 {
     const void*  oct;         /* opcode table blocks were built for  */
+    uint32_t     hot;         /* visits before compiling (< 0xFFFF)  */
+    uint64_t     heat_clock;  /* instructions since the last decay   */
     void*        priv;        /* backend state (asmjit runtime)      */
     HJIT_STATS   stats;
+    uint16_t     heat [ HJIT_HEAT_SIZE ];  /* recent visits by hash */
     HJIT_ENTRY   table[ HJIT_TABLE_SIZE ];
 }
 HJIT_CTX;
@@ -199,6 +216,23 @@ static inline HJIT_ENTRY* hjit_slot( HJIT_CTX* ctx, const unsigned char* ip )
     uintptr_t a = (uintptr_t) ip;
     return &ctx->table[ ((a >> 1) ^ (a >> (1 + HJIT_TABLE_BITS)))
                         & (HJIT_TABLE_SIZE - 1) ];
+}
+
+static inline uint16_t* hjit_heat( HJIT_CTX* ctx, const unsigned char* ip )
+{
+    uintptr_t a = (uintptr_t) ip;
+    return &ctx->heat[ ((a >> 1) ^ (a >> (1 + HJIT_HEAT_BITS)) ^ (a >> 13))
+                       & (HJIT_HEAT_SIZE - 1) ];
+}
+
+/* Halve all counters that are not 'hot' (the hot marker stays) */
+static inline void hjit_decay( HJIT_CTX* ctx )
+{
+    uint32_t i;
+    for (i = 0; i < HJIT_HEAT_SIZE; i++)
+        if (ctx->heat[i] != HJIT_HEAT_HOT)
+            ctx->heat[i] >>= 1;
+    ctx->heat_clock = 0;
 }
 
 #ifdef __cplusplus

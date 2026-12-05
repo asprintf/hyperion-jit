@@ -173,8 +173,14 @@
       }
 
       if ((ctx = hjit_create( &layout )))
-          logmsg( "HJIT: experimental JIT enabled on CPU %02X%s\n", regs->cpuad,
-                  layout.inline_ok ? " (inline loads/stores)" : "" );
+      {
+          const char* hot = getenv( "HERCULES_JIT_HOT" );
+          ctx->hot = (hot && atoi( hot ) > 0) ? (U32) atoi( hot ) : HJIT_HOT_THRESHOLD;
+          if (ctx->hot >= HJIT_HEAT_HOT)
+              ctx->hot = HJIT_HEAT_HOT - 1;
+          logmsg( "HJIT: experimental JIT enabled on CPU %02X%s, hot after %u\n",
+                  regs->cpuad, layout.inline_ok ? " (inline ops)" : "", ctx->hot );
+      }
       else
           logmsg( "HJIT: CPU %02X: JIT init failed, interpreting\n", regs->cpuad );
 
@@ -190,10 +196,10 @@
           return;
       logmsg( "HJIT: CPU %02X: compiled %"PRIu64" blocks (%"PRIu64" insts),"
               " %"PRIu64" fails, %"PRIu64" stale, %"PRIu64" evicted,"
-              " %"PRIu64" flushes\n",
+              " %"PRIu64" flushes, %"PRIu64" collisions\n",
               cpu, ctx->stats.compiled, ctx->stats.compiled_insts,
               ctx->stats.failed, ctx->stats.stale, ctx->stats.evicted,
-              ctx->stats.flushes );
+              ctx->stats.flushes, ctx->stats.collisions );
       logmsg( "HJIT: CPU %02X: %"PRIu64" block runs, %"PRIu64" insts in"
               " blocks, %"PRIu64" interpreted in hjit loop, %"PRIu64
               " compiled inline, %"PRIu64" inline fallbacks\n",
@@ -2203,7 +2209,7 @@ static void ARCH_DEP( hjit_build )( REGS* regs, const INSTR_FUNC* oct,
 
     e->fn    = n ? hjit_compile( ctx, n, ips, raw, handlers, ilc, inl ) : NULL;
     e->ninst = e->fn ? n : 0;
-    e->hits  = 0;
+    e->hits  = e->fn ? HJIT_CREDIT_INIT : 0;
 }
 
 /*-------------------------------------------------------------------*/
@@ -2217,6 +2223,7 @@ static int ARCH_DEP( hjit_run )( REGS* regs, const INSTR_FUNC* oct,
                                  HJIT_CTX* ctx )
 {
     int   n         = 0;
+    int   ninterp   = 0;        /* (stats: counted here, added once) */
     bool  candidate = true;     /* regs->ip is a possible block start */
 
     if (ctx->oct != (const void*) oct)
@@ -2238,15 +2245,37 @@ static int ARCH_DEP( hjit_run )( REGS* regs, const INSTR_FUNC* oct,
 #endif
         if (candidate)
         {
-            HJIT_ENTRY* e = hjit_slot( ctx, ip );
+            /* Cheap first filter: recent visits per hash bucket in a */
+            /* small table; only hot buckets go to the block table    */
+            uint16_t*   h = hjit_heat( ctx, ip );
+            HJIT_ENTRY* e;
 
+            if (*h != HJIT_HEAT_HOT)
+            {
+                if (++*h < ctx->hot)
+                    goto interpret;
+                *h = HJIT_HEAT_HOT;
+            }
+
+            e = hjit_slot( ctx, ip );
             if (e->ip != ip)
             {
-                if (e->fn)
-                    ctx->stats.evicted++;
-                hjit_drop( ctx, e );
-                e->ip   = ip;
-                e->hits = 1;
+                /* A compiled block keeps its slot until colliding   */
+                /* visits have used up its credit (it earns credit   */
+                /* back each time it runs)                           */
+                if (e->fn && e->hits > 1)
+                {
+                    e->hits--;
+                    ctx->stats.collisions++;
+                }
+                else
+                {
+                    if (e->fn)
+                        ctx->stats.evicted++;
+                    hjit_drop( ctx, e );
+                    e->ip   = ip;
+                    e->hits = 1;
+                }
             }
             else if (e->fn)
             {
@@ -2255,13 +2284,15 @@ static int ARCH_DEP( hjit_run )( REGS* regs, const INSTR_FUNC* oct,
                 {
                     ctx->stats.block_runs++;
                     ctx->stats.block_insts += (U64) k;
+                    if (e->hits < HJIT_CREDIT_MAX)
+                        e->hits++;
                     n += k;
                     continue;           /* still a candidate */
                 }
-                ctx->stats.stale++;     /* first opcode changed */
-                hjit_drop( ctx, e );
+                ctx->stats.stale++;     /* first opcode changed (or  */
+                hjit_drop( ctx, e );    /* PER on at block entry)    */
             }
-            else if (++e->hits >= HJIT_HOT_THRESHOLD)
+            else if (++e->hits >= HJIT_SLOT_THRESHOLD)
             {
                 ARCH_DEP( hjit_build )( regs, oct, ctx, e );
                 if (e->fn)
@@ -2269,14 +2300,18 @@ static int ARCH_DEP( hjit_run )( REGS* regs, const INSTR_FUNC* oct,
             }
         }
 
+interpret:
         /* Interpret one instruction; a non-sequential next ip means */
         /* a branch (or interrupt etc.): next ip is a block start.   */
         ilc = ILC( ip[0] );
         EXECUTE_INSTRUCTION( oct, ip, regs );
-        ctx->stats.interp_insts++;
+        ninterp++;
         n++;
         candidate = (regs->ip != ip + ilc);
     }
+    ctx->stats.interp_insts += (U64) ninterp;
+    if ((ctx->heat_clock += (U64) n) >= HJIT_HEAT_DECAY)
+        hjit_decay( ctx );
     return n;
 }
 #endif /* defined( ENABLE_HJIT ) */
