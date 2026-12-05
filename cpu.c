@@ -2284,7 +2284,7 @@ static int ARCH_DEP( hjit_run )( REGS* regs, const INSTR_FUNC* oct,
                 int k;
                 hjit_link( ctx, e );    /* chain the previous block's */
                                         /* exit here, if it leads here */
-                k = e->fn( regs, MAX_CPU_LOOPS - n );
+                k = hjit_enter( ctx, regs, MAX_CPU_LOOPS - n, e->fn );
                 if (k)
                 {
                     ctx->stats.block_runs++;

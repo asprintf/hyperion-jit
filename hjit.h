@@ -51,12 +51,13 @@ extern "C" {
 /* Same shape as Hercules' INSTR_FUNC on x86-64 SysV */
 typedef void (*HJIT_HANDLER)( unsigned char* inst, void* regs );
 
-/* Returns the number of instructions it fully executed (0 = the     */
-/* first instruction's opcode no longer matches: block is stale).    */
-/* A block whose inlined branch jumps back to its own start loops in */
-/* machine code, but stops once it has executed 'budget' or more     */
-/* instructions (budget >= 1), so interrupts are checked on time.    */
-typedef int  (*HJIT_BLOCK)( void* regs, int budget );
+/* Compiled code of a block. Not a C function: run it with          */
+/* hjit_enter, which returns the number of instructions executed     */
+/* (0 = the first instruction no longer matches: block is stale, or  */
+/* PER/EX active). Loops and chained blocks go on in machine code,   */
+/* but stop once 'budget' (>= 1) or more instructions have run, so   */
+/* interrupts are checked on time.                                   */
+typedef const struct HJIT_CODE* HJIT_BLOCK;
 
 typedef struct HJIT_LAYOUT
 {
@@ -191,6 +192,8 @@ typedef struct HJIT_CTX
     uint64_t     heat_clock;  /* instructions since the last decay   */
     void*        last_exit;   /* chainable exit the last block left  */
                               /* through (backend data) or NULL      */
+    int        (*enter)( void* regs, int budget, HJIT_BLOCK fn );
+    void*        glue[3];     /* backend: handler-call helpers       */
     void*        priv;        /* backend state (asmjit runtime)      */
     HJIT_STATS   stats;
     uint16_t     heat [ HJIT_HEAT_SIZE ];  /* recent visits by hash */
@@ -199,6 +202,12 @@ typedef struct HJIT_CTX
 HJIT_CTX;
 
 HJIT_CTX*  hjit_create ( const HJIT_LAYOUT* layout );
+
+/* Run a compiled block (see HJIT_BLOCK) */
+static inline int hjit_enter( HJIT_CTX* ctx, void* regs, int budget, HJIT_BLOCK fn )
+{
+    return ctx->enter( regs, budget, fn );
+}
 
 /* Block chaining: if the block that just ran left through a          */
 /* chainable exit (ctx->last_exit) leading to e->ip, patch that exit  */
