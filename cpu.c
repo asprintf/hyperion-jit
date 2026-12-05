@@ -134,20 +134,41 @@
           layout.off_tlb_acc     = offsetof( REGS, tlb.acc[0] );
           layout.off_tlb_fetchok = offsetof( REGS, tlb.fetchok[0] );
 
-          /* 'permode' is a bit-field: find its byte and bit */
-          if ((t = calloc( 1, sizeof( REGS ))))
+          layout.off_cc          = offsetof( REGS, psw.cc );
+          layout.off_aip         = offsetof( REGS, aip );
+          layout.off_aiv         = offsetof( REGS, aiv.D );
+          layout.off_bear        = offsetof( REGS, bear );
+          layout.off_progmask    = offsetof( REGS, psw.progmask );
+          layout.fo_mask         = BIT( PSW_FOBIT );
+
+          /* Bit-fields: set one in a zeroed REGS, see which byte    */
+          /* and bit changed                                         */
+          #define HJIT_FIND_BIT( _field, _off, _mask )               \
+              do {                                                   \
+                  memset( t, 0, sizeof( REGS ));                     \
+                  t->_field = 1;                                     \
+                  for (i = 0; i < sizeof( REGS ); i++)               \
+                      if (((BYTE*) t)[i])                            \
+                      {                                              \
+                          layout._off  = i;                          \
+                          layout._mask = ((BYTE*) t)[i];             \
+                          break;                                     \
+                      }                                              \
+              } while (0)
+
+          if ((t = malloc( sizeof( REGS ))))
           {
-              t->permode = 1;
-              for (i = 0; i < sizeof( REGS ); i++)
-                  if (((BYTE*) t)[i])
-                  {
-                      layout.off_permode  = i;
-                      layout.permode_mask = ((BYTE*) t)[i];
-                      break;
-                  }
+              HJIT_FIND_BIT( permode,     off_permode,  permode_mask  );
+              HJIT_FIND_BIT( execflag,    off_execflag, execflag_mask );
+              HJIT_FIND_BIT( psw.amode64, off_amode64,  amode64_mask  );
               free( t );
           }
-          layout.inline_ok = layout.permode_mask
+          #undef HJIT_FIND_BIT
+
+          layout.inline_ok = 1
+                          && layout.permode_mask
+                          && layout.execflag_mask
+                          && layout.amode64_mask
                           && !(inl && inl[0] == '0');
       }
 
@@ -179,6 +200,13 @@
               cpu, ctx->stats.block_runs, ctx->stats.block_insts,
               ctx->stats.interp_insts, ctx->stats.inlined,
               ctx->stats.inline_slow );
+      {
+          int op;
+          for (op = 0; op < 32; op++)
+              if (ctx->stats.inline_slow_op[ op ])
+                  logmsg( "HJIT: CPU %02X: inline op %d: %"PRIu64" fallbacks\n",
+                          cpu, op, ctx->stats.inline_slow_op[ op ]);
+      }
       hjit_ctx[ cpu ] = NULL;
       hjit_destroy( ctx );
   }
@@ -2071,11 +2099,53 @@ static inline void ARCH_DEP( hjit_decode_inline )( const BYTE* ip,
     static_assert( USE_ARMODE > 15, "arn" );
     static_assert( sizeof( ((REGS*)0)->aea_ar_struct[0] ) == 4, "aea_ar" );
     static_assert( sizeof( ((REGS*)0)->tlbID ) == 4, "tlbID" );
+    static_assert( sizeof( ((REGS*)0)->psw.cc ) == 1, "cc" );
+    static_assert( sizeof( ((REGS*)0)->bear ) == 8, "bear" );
+
+    memcpy( in->bytes, ip, ILC( ip[0] ));
+    in->r1 = ip[1] >> 4;
+    in->x2 = ip[1] & 0x0F;          /* (r2 for RR ops) */
 
     switch (ip[0])
     {
-    case 0x58:  in->op = HJIT_OP_L;   break;
-    case 0x50:  in->op = HJIT_OP_ST;  break;
+    /* RR */
+    case 0x18:  in->op = HJIT_OP_LR;   return;
+    case 0x12:  in->op = HJIT_OP_LTR;  return;
+    case 0x19:  in->op = HJIT_OP_CR;   return;
+    case 0x15:  in->op = HJIT_OP_CLR;  return;
+    case 0x1A:  in->op = HJIT_OP_AR;   return;
+
+    /* RI: A7 r1 op i2 */
+    case 0xA7:
+        in->imm  = (S16) fetch_hw( ip + 2 );
+        in->disp = 2 * in->imm;     /* (branches) */
+        switch (ip[1] & 0x0F)
+        {
+        case 0x4: in->op = HJIT_OP_BRC;   return;
+        case 0x6: in->op = HJIT_OP_BRCT;  return;
+        case 0x7: in->op = HJIT_OP_BRCTG; return;
+        case 0x8: in->op = HJIT_OP_LHI;   return;
+        case 0x9: in->op = HJIT_OP_LGHI;  return;
+        case 0xA: in->op = HJIT_OP_AHI;   return;
+        case 0xE: in->op = HJIT_OP_CHI;   return;
+        }
+        return;
+
+    /* RIL: C0 m1 4 ri2 */
+    case 0xC0:
+        if ((ip[1] & 0x0F) == 0x4)
+        {
+            in->op   = HJIT_OP_BRCL;
+            in->disp = (int32_t)( 2 * (S64)(S32) fetch_fw( ip + 2 ));
+            /* (only in-page offsets are inlined; others call) */
+            if (in->disp <= -4096 || in->disp >= 4096)
+                in->disp = 4096;
+        }
+        return;
+
+    case 0x41:  in->op = HJIT_OP_LA;   break;
+    case 0x58:  in->op = HJIT_OP_L;    break;
+    case 0x50:  in->op = HJIT_OP_ST;   break;
     case 0xE3:
         if      (ip[5] == 0x04) in->op = HJIT_OP_LG;
         else if (ip[5] == 0x24) in->op = HJIT_OP_STG;
@@ -2084,6 +2154,7 @@ static inline void ARCH_DEP( hjit_decode_inline )( const BYTE* ip,
     default:
         return;
     }
+    /* RX / RXY */
     in->r1 = ip[1] >> 4;
     in->x2 = ip[1] & 0x0F;
     in->b2 = ip[2] >> 4;
@@ -2096,7 +2167,6 @@ static inline void ARCH_DEP( hjit_decode_inline )( const BYTE* ip,
             d |= (int32_t) 0xFFF00000;
         in->disp = d;
     }
-    memcpy( in->bytes, ip, ILC( ip[0] ));
 #else
     UNREFERENCED( ip );
 #endif
@@ -2180,7 +2250,7 @@ static int ARCH_DEP( hjit_run )( REGS* regs, const INSTR_FUNC* oct,
             }
             else if (e->fn)
             {
-                int k = e->fn( regs );
+                int k = e->fn( regs, MAX_CPU_LOOPS - n );
                 if (k)
                 {
                     ctx->stats.block_runs++;

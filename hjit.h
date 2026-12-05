@@ -42,7 +42,10 @@ typedef void (*HJIT_HANDLER)( unsigned char* inst, void* regs );
 
 /* Returns the number of instructions it fully executed (0 = the     */
 /* first instruction's opcode no longer matches: block is stale).    */
-typedef int  (*HJIT_BLOCK)( void* regs );
+/* A block whose inlined branch jumps back to its own start loops in */
+/* machine code, but stops once it has executed 'budget' or more     */
+/* instructions (budget >= 1), so interrupts are checked on time.    */
+typedef int  (*HJIT_BLOCK)( void* regs, int budget );
 
 typedef struct HJIT_LAYOUT
 {
@@ -72,6 +75,18 @@ typedef struct HJIT_LAYOUT
     size_t  off_tlb_common; /* tlb.common[0]  (BYTE)                 */
     size_t  off_tlb_acc;    /* tlb.acc[0]     (BYTE)                 */
     size_t  off_tlb_fetchok;/* tlb.fetchok[0] (BYTE)                 */
+
+    /* Stage 4 (inlined register ops and relative branches)          */
+    size_t  off_cc;         /* psw.cc (BYTE)                         */
+    size_t  off_amode64;    /* byte holding psw 'amode64' bit ...    */
+    uint8_t amode64_mask;   /* ... and its mask                      */
+    size_t  off_execflag;   /* byte holding the 'execflag' bit ...   */
+    uint8_t execflag_mask;  /* ... and its mask                      */
+    size_t  off_aip;        /* aip (BYTE*)                           */
+    size_t  off_aiv;        /* aiv.D (U64)                           */
+    size_t  off_bear;       /* bear (U64)                            */
+    size_t  off_progmask;   /* psw.progmask (BYTE)                   */
+    uint8_t fo_mask;        /* BIT( PSW_FOBIT ): fixed-pt overflow   */
 }
 HJIT_LAYOUT;
 
@@ -94,14 +109,34 @@ enum
     HJIT_OP_L,              /* 58    L    r1,d2(x2,b2)   4 bytes     */
     HJIT_OP_ST,             /* 50    ST   r1,d2(x2,b2)   4 bytes     */
     HJIT_OP_LG,             /* E3.04 LG   r1,d2(x2,b2)   8 bytes     */
-    HJIT_OP_STG             /* E3.24 STG  r1,d2(x2,b2)   8 bytes     */
+    HJIT_OP_STG,            /* E3.24 STG  r1,d2(x2,b2)   8 bytes     */
+
+    /* Stage 4: register ops (fall back on overflow or PER)          */
+    HJIT_OP_LR,             /* 18    LR   r1,r2                      */
+    HJIT_OP_LTR,            /* 12    LTR  r1,r2                      */
+    HJIT_OP_CR,             /* 19    CR   r1,r2                      */
+    HJIT_OP_CLR,            /* 15    CLR  r1,r2                      */
+    HJIT_OP_AR,             /* 1A    AR   r1,r2                      */
+    HJIT_OP_LA,             /* 41    LA   r1,d2(x2,b2)               */
+    HJIT_OP_LHI,            /* A7x8  LHI  r1,i2                      */
+    HJIT_OP_LGHI,           /* A7x9  LGHI r1,i2                      */
+    HJIT_OP_AHI,            /* A7xA  AHI  r1,i2                      */
+    HJIT_OP_CHI,            /* A7xE  CHI  r1,i2                      */
+
+    /* Stage 4: relative branches (disp = byte offset, r1 = mask)    */
+    HJIT_OP_BRC,            /* A7x4  BRC  m1,ri2                     */
+    HJIT_OP_BRCT,           /* A7x6  BRCT r1,ri2                     */
+    HJIT_OP_BRCTG,          /* A7x7  BRCTG r1,ri2                    */
+    HJIT_OP_BRCL            /* C0x4  BRCL m1,ri2                     */
 };
 
 typedef struct HJIT_INLINE
 {
     uint8_t   op;           /* HJIT_OP_xxx                           */
-    uint8_t   r1, x2, b2;
-    int32_t   disp;         /* sign-extended displacement            */
+    uint8_t   r1, x2, b2;   /* (r2 is in x2 for RR ops)              */
+    int32_t   disp;         /* sign-extended displacement, or the    */
+                            /* branch offset in bytes                */
+    int32_t   imm;          /* sign-extended immediate (RI ops)      */
     uint8_t   bytes[6];     /* the whole instruction as in memory    */
 }
 HJIT_INLINE;
@@ -128,6 +163,7 @@ typedef struct HJIT_STATS
     uint64_t  interp_insts;   /* instructions interpreted by hjit_run*/
     uint64_t  inlined;        /* instructions compiled inline        */
     uint64_t  inline_slow;    /* inline code fell back to handler    */
+    uint64_t  inline_slow_op[ 32 ];   /* ... by HJIT_OP_xxx          */
 }
 HJIT_STATS;
 

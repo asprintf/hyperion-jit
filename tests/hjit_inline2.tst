@@ -1,0 +1,175 @@
+*Testcase hjit_inline2: register ops and relative branches (JIT stage 4)
+#
+# Written for the experimental JIT (stage 4 inlines LR LTR CR CLR AR LA
+# LHI LGHI AHI CHI BRC BRCT BRCTG BRCL), but it is a plain test: it must
+# pass with the JIT off. Loops run 100 times so the JIT compiles them.
+# DAT on (tables as in hjit_bench_dat.tst), 64-bit, key 0.
+#
+# F  for i = 1..100, x = i-50: the condition code of LTR, CR, CLR, CHI,
+#    AR (overflow, FO mask off) and AHI (overflow) is counted per cc in
+#    a table of 4 words (IPM, then L/AHI/ST indexed by cc), and BRC/BRCL
+#    on LTR's cc add 1 (x<0), 1000 (x=0) or 100 (x>0) to R3.
+# G  LA in 24-, 31- and 64-bit mode (bits 0-31 kept unless 64-bit),
+#    in a BRCT loop that jumps back to its own start.
+# H  AHI overflow with the fixed-point-overflow mask on: program check
+#    0008 each pass (counted in R15 by the handler at 800); the BEAR
+#    stored at 110 by the last one must be the BRCTG's address.
+# I  BRCL to another page (offset > 4K: never inlined), which ends.
+#
+# Listing and r commands come from tests/hjit_inline2_gen.py, which lays
+# the code out and computes the branch offsets (so they agree).
+#
+#  200  A7F90000          LGHI R15,0
+#  204  A7290064          LGHI R2,100
+#  208  A7490000          LGHI R4,0
+#  20C  A7B9001E          LGHI R11,30
+#  210  A74A0001     LF   AHI  R4,1         i
+#  214  1854              LR   R5,R4
+#  216  A75AFFCE          AHI  R5,-50       x = i-50
+#  21A  1255              LTR  R5,R5
+#  21C  A7993000          LGHI R9,X'3000'   tally cc at 3000
+#  220  B2220060          IPM  R6
+#  224  8860001C          SRL  R6,28
+#  228  89600002          SLL  R6,2
+#  22C  58769000          L    R7,0(R6,R9)
+#  230  A77A0001          AHI  R7,1
+#  234  50769000          ST   R7,0(R6,R9)
+#  238  194B              CR   R4,R11
+#  23A  A7993020          LGHI R9,X'3020'   tally cc at 3020
+#  23E  B2220060          IPM  R6
+#  242  8860001C          SRL  R6,28
+#  246  89600002          SLL  R6,2
+#  24A  58769000          L    R7,0(R6,R9)
+#  24E  A77A0001          AHI  R7,1
+#  252  50769000          ST   R7,0(R6,R9)
+#  256  155B              CLR  R5,R11
+#  258  A7993040          LGHI R9,X'3040'   tally cc at 3040
+#  25C  B2220060          IPM  R6
+#  260  8860001C          SRL  R6,28
+#  264  89600002          SLL  R6,2
+#  268  58769000          L    R7,0(R6,R9)
+#  26C  A77A0001          AHI  R7,1
+#  270  50769000          ST   R7,0(R6,R9)
+#  274  A75EFFF6          CHI  R5,-10
+#  278  A7993060          LGHI R9,X'3060'   tally cc at 3060
+#  27C  B2220060          IPM  R6
+#  280  8860001C          SRL  R6,28
+#  284  89600002          SLL  R6,2
+#  288  58769000          L    R7,0(R6,R9)
+#  28C  A77A0001          AHI  R7,1
+#  290  50769000          ST   R7,0(R6,R9)
+#  294  18D4              LR   R13,R4
+#  296  89D00018          SLL  R13,24
+#  29A  1ADD              AR   R13,R13      overflow if i>=64
+#  29C  A7993080          LGHI R9,X'3080'   tally cc at 3080
+#  2A0  B2220060          IPM  R6
+#  2A4  8860001C          SRL  R6,28
+#  2A8  89600002          SLL  R6,2
+#  2AC  58769000          L    R7,0(R6,R9)
+#  2B0  A77A0001          AHI  R7,1
+#  2B4  50769000          ST   R7,0(R6,R9)
+#  2B8  C0D17FFFFF9B      LGFI R13,X'7FFFFF9B'
+#  2BE  1AD4              AR   R13,R4
+#  2C0  A7DA0032          AHI  R13,50       overflow if i>50
+#  2C4  A79930A0          LGHI R9,X'30A0'   tally cc at 30A0
+#  2C8  B2220060          IPM  R6
+#  2CC  8860001C          SRL  R6,28
+#  2D0  89600002          SLL  R6,2
+#  2D4  58769000          L    R7,0(R6,R9)
+#  2D8  A77A0001          AHI  R7,1
+#  2DC  50769000          ST   R7,0(R6,R9)
+#  2E0  1255              LTR  R5,R5
+#  2E2  A7440009          BRC  4,LOW
+#  2E6  A724000B          BRC  2,HIGH
+#  2EA  A73A03E8          AHI  R3,1000      x = 0
+#  2EE  C0F400000009      BRCL 15,NEXT
+#  2F4  A73A0001     LOW  AHI  R3,1         x < 0
+#  2F8  A7F40004          BRC  15,NEXT
+#  2FC  A73A0064     HIGH AHI  R3,100       x > 0
+#  300  A727FF88     NEXT BRCTG R2,LF
+#  304  A7290064          LGHI R2,100
+#  308  A7693100          LGHI R6,X'3100'
+#  30C  C08812345678      IIHF R8,X'12345678'
+#  312  C0899ABCDEF0      IILF R8,X'9ABCDEF0'
+#  318  C078AAAAAAAA LG   IIHF R7,X'AAAAAAAA'
+#  31E  C079BBBBBBBB      IILF R7,X'BBBBBBBB'
+#  324  B90400A7          LGR  R10,R7
+#  328  B90400B7          LGR  R11,R7
+#  32C  010C              SAM24
+#  32E  41708001          LA   R7,1(,R8)
+#  332  010D              SAM31
+#  334  41A08001          LA   R10,1(,R8)
+#  338  010E              SAM64
+#  33A  41B88010          LA   R11,X'10'(R8,R8)
+#  33E  E37060000024      STG  R7,0(,R6)
+#  344  E3A060080024      STG  R10,8(,R6)
+#  34A  E3B060100024      STG  R11,16(,R6)
+#  350  A726FFE4          BRCT R2,LG
+#  354  C01108000000      LGFI R1,X'08000000'
+#  35A  0410              SPM  R1           FO mask on
+#  35C  A7290064          LGHI R2,100
+#  360  C0D17FFFFFFF LH   LGFI R13,X'7FFFFFFF'
+#  366  A7DA0001          AHI  R13,1        pgm check 0008
+#  36A  A727FFFB          BRCTG R2,LH       (BEAR at the last check)
+#  36E  A7180000          LHI  R1,0
+#  372  0410              SPM  R1
+#  374  C0F400000E46      BRCL 15,FAR
+#  2000 B2B20900     FAR  LPSWE X'900'      done
+#
+#  800  A7FB0001          AGHI R15,1        program-check handler
+#  804  B2B20150          LPSWE X'150'      resume (program old PSW)
+#
+sysclear
+archlvl z
+r    10000=0000000000011000
+r    11000=0000000000000000000000000000100000000000000020000000000000003000
+r    11020=0000000000004000000000000000500000000000000060000000000000007000
+r    11040=00000000000080000000000000009000000000000000A000000000000000B000
+r    11060=000000000000C000000000000000D000000000000000E000000000000000F000
+cr   1=0000000000010000
+# restart new PSW: DAT on, 64-bit, IA 200; program new PSW: DAT on, IA 800
+r    1A0=04000001800000000000000000000200
+r    1D0=04000001800000000000000000000800
+r    200=A7F90000A7290064A7490000A7B9001EA74A00011854A75AFFCE1255A7993000
+r    220=B22200608860001C8960000258769000A77A000150769000194BA7993020
+r    23E=B22200608860001C8960000258769000A77A000150769000155BA7993040
+r    25C=B22200608860001C8960000258769000A77A000150769000A75EFFF6A7993060
+r    27C=B22200608860001C8960000258769000A77A00015076900018D489D000181ADD
+r    29C=A7993080B22200608860001C8960000258769000A77A000150769000
+r    2B8=C0D17FFFFF9B1AD4A7DA0032A79930A0B22200608860001C8960000258769000
+r    2D8=A77A0001507690001255A7440009A724000BA73A03E8C0F400000009A73A0001
+r    2F8=A7F40004A73A0064A727FF88A7290064A7693100C08812345678C0899ABCDEF0
+r    318=C078AAAAAAAAC079BBBBBBBBB90400A7B90400B7010C41708001010D41A08001
+r    338=010E41B88010E37060000024E3A060080024E3B060100024A726FFE4
+r    354=C011080000000410A7290064C0D17FFFFFFFA7DA0001A727FFFBA71800000410
+r    374=C0F400000E46
+r    2000=B2B20900
+r    800=A7FB0001B2B20150
+r    900=00020001800000000000000000000000
+# 100 fixed-point overflow exceptions (section H), handled by the test
+*Program 0008
+runtest 1.0
+*Compare
+gpr
+*Gpr 3 00000000000017A1
+*Gpr 13 0000000080000000
+*Gpr 15 0000000000000064
+r 3000.10
+*Want "F: LTR cc 0-3" 00000001 00000031 00000032 00000000
+r 3020.10
+*Want "F: CR cc 0-3"  00000001 0000001D 00000046 00000000
+r 3040.10
+*Want "F: CLR cc 0-3" 00000001 0000001E 00000045 00000000
+r 3060.10
+*Want "F: CHI cc 0-3" 00000001 00000027 0000003C 00000000
+r 3080.10
+*Want "F: AR cc 0-3"  00000000 00000000 0000003F 00000025
+r 30A0.10
+*Want "F: AHI cc 0-3" 00000000 00000000 00000032 00000032
+r 3100.10
+*Want "G: LA 24-bit, 31-bit" AAAAAAAA 00BCDEF1 AAAAAAAA 1ABCDEF1
+r 3110.8
+*Want "G: LA 64-bit with index" 2468ACF1 3579BDF0
+r 110.8
+*Want "H: BEAR = BRCTG at 36A" 00000000 0000036A
+*Done

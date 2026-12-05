@@ -110,6 +110,13 @@ void perfmap_add( const void* code, size_t size, const void* ip, int n )
     }
 }
 
+/* Registers of the generated code (callee-saved: survive calls)   */
+const x86::Gp REGS   = x86::rbx;    /* REGS*                          */
+const x86::Gp IP     = x86::r12;    /* current instruction (mainstor) */
+const x86::Gp DONE   = x86::r13d;   /* insts done in earlier loop     */
+                                    /* passes of this block           */
+const x86::Gp BUDGET = x86::r14d;   /* loop while DONE < BUDGET       */
+
 /*-------------------------------------------------------------------*/
 /* Stage 3: inline L / ST / LG / STG (z/Architecture).               */
 /*                                                                   */
@@ -135,8 +142,6 @@ void perfmap_add( const void* code, size_t size, const void* ip, int n )
 void emit_inline_mem( x86::Assembler& a, const HJIT_LAYOUT& L,
                       const HJIT_INLINE& in, int ilc, Label slow )
 {
-    const x86::Gp REGS = x86::rbx;
-    const x86::Gp IP   = x86::r12;
     const x86::Gp EA   = x86::rax;
     const x86::Gp CRN  = x86::rcx;
     const x86::Gp IX   = x86::rdx;
@@ -149,10 +154,6 @@ void emit_inline_mem( x86::Assembler& a, const HJIT_LAYOUT& L,
     Label key_ok = a.new_label();
 
     auto R = [&]( size_t off ) { return (int32_t) off; };
-
-    /* PER active: let the handler do it all */
-    a.test( x86::byte_ptr( REGS, R( L.off_permode )), Imm( L.permode_mask ));
-    a.jnz( slow );
 
     /* Effective address */
     a.mov( EA, Imm( (int64_t) in.disp ));
@@ -247,6 +248,218 @@ void emit_inline_mem( x86::Assembler& a, const HJIT_LAYOUT& L,
     a.mov( x86::byte_ptr( REGS, R( L.off_ilc )), ilc );
 }
 
+/*-------------------------------------------------------------------*/
+/* psw.cc = (a < b) ? 1 : (a > b) ? 2 : 0, from the flags of the     */
+/* preceding cmp/test. Clobbers al, cl.                              */
+/*-------------------------------------------------------------------*/
+void emit_cc( x86::Assembler& a, const HJIT_LAYOUT& L, bool is_signed )
+{
+    if (is_signed) { a.setl( x86::al ); a.setg( x86::cl ); }
+    else           { a.setb( x86::al ); a.seta( x86::cl ); }
+    a.add( x86::cl, x86::cl );
+    a.or_( x86::al, x86::cl );
+    a.mov( x86::byte_ptr( REGS, (int32_t) L.off_cc ), x86::al );
+}
+
+/* INST_UPDATE_PSW( regs, ilc, ilc ) with IP kept in step */
+void emit_advance( x86::Assembler& a, const HJIT_LAYOUT& L, int ilc )
+{
+    a.lea( IP, x86::ptr( IP, ilc ));
+    a.mov( x86::qword_ptr( REGS, (int32_t) L.off_ip ), IP );
+    a.mov( x86::byte_ptr( REGS, (int32_t) L.off_ilc ), ilc );
+}
+
+/*-------------------------------------------------------------------*/
+/* Stage 4: inline register ops (z/Arch; PER already known off).     */
+/* Mirrors the handlers in general1.c / esame.c:                     */
+/*   LR   GR_L(r1) = GR_L(r2)                                        */
+/*   LTR  same, cc = signed sign of result                           */
+/*   CR   cc = signed compare GR_L(r1) : GR_L(r2)                    */
+/*   CLR  cc = unsigned compare                                      */
+/*   AR   32-bit signed add, cc from result, cc 3 on overflow; if    */
+/*        the FO program-mask bit is on, overflow -> handler (pgm chk)*/
+/*   LA   SET_GR_A( r1, ea ): GR_G if psw.amode64, else GR_L         */
+/*   LHI  GR_L(r1) = (S16) i2      LGHI  GR_G(r1) = (S16) i2         */
+/*   AHI  like AR with (S16) i2    CHI   signed compare with (S16)i2 */
+/* RR ops: ip += 2, ilc = 2; RX/RI ops: ip += 4, ilc = 4.            */
+/* Nothing is stored before the last check that can go to 'slow'.    */
+/*-------------------------------------------------------------------*/
+void emit_inline_reg( x86::Assembler& a, const HJIT_LAYOUT& L,
+                      const HJIT_INLINE& in, int ilc, Label slow )
+{
+    auto GRL = [&]( int r ) { return x86::dword_ptr( REGS, (int32_t)( L.off_gr_l + 8 * r )); };
+    auto GRG = [&]( int r ) { return x86::qword_ptr( REGS, (int32_t)( L.off_gr   + 8 * r )); };
+    const int r1 = in.r1, r2 = in.x2;
+
+    switch (in.op)
+    {
+    case HJIT_OP_LR:
+        a.mov( x86::eax, GRL( r2 ));
+        a.mov( GRL( r1 ), x86::eax );
+        break;
+    case HJIT_OP_LTR:
+        a.mov( x86::eax, GRL( r2 ));
+        a.mov( GRL( r1 ), x86::eax );
+        a.test( x86::eax, x86::eax );
+        emit_cc( a, L, true );
+        break;
+    case HJIT_OP_CR:
+    case HJIT_OP_CLR:
+        a.mov( x86::eax, GRL( r1 ));
+        a.cmp( x86::eax, GRL( r2 ));
+        emit_cc( a, L, in.op == HJIT_OP_CR );
+        break;
+    case HJIT_OP_AR:
+    case HJIT_OP_AHI:
+    {
+        /* add_signed: cc 3 on overflow, else sign of the result;    */
+        /* overflow with the FO program-mask bit on -> handler       */
+        /* (program check)                                           */
+        Label ovf = a.new_label(), done = a.new_label();
+        a.mov( x86::edx, GRL( r1 ));
+        if (in.op == HJIT_OP_AR) a.add( x86::edx, GRL( r2 ));
+        else                     a.add( x86::edx, Imm( in.imm ));
+        a.jo( ovf );
+        a.mov( GRL( r1 ), x86::edx );
+        a.test( x86::edx, x86::edx );
+        emit_cc( a, L, true );
+        a.jmp( done );
+        a.bind( ovf );
+        a.test( x86::byte_ptr( REGS, (int32_t) L.off_progmask ), Imm( L.fo_mask ));
+        a.jnz( slow );
+        a.mov( GRL( r1 ), x86::edx );
+        a.mov( x86::byte_ptr( REGS, (int32_t) L.off_cc ), 3 );
+        a.bind( done );
+        break;
+    }
+    case HJIT_OP_CHI:
+        a.cmp( GRL( r1 ), Imm( in.imm ));
+        emit_cc( a, L, true );
+        break;
+    case HJIT_OP_LHI:
+        a.mov( GRL( r1 ), Imm( in.imm ));
+        break;
+    case HJIT_OP_LGHI:
+        a.mov( GRG( r1 ), Imm( in.imm ));   /* imm32 sign-extended */
+        break;
+    case HJIT_OP_LA:
+    {
+        Label l32 = a.new_label(), done = a.new_label();
+        a.mov( x86::rax, Imm( (int64_t) in.disp ));
+        if (in.x2) a.add( x86::rax, GRG( in.x2 ));
+        if (in.b2) a.add( x86::rax, GRG( in.b2 ));
+        a.and_( x86::rax, x86::qword_ptr( REGS, (int32_t) L.off_amask ));
+        a.test( x86::byte_ptr( REGS, (int32_t) L.off_amode64 ), Imm( L.amode64_mask ));
+        a.jz( l32 );
+        a.mov( GRG( r1 ), x86::rax );
+        a.jmp( done );
+        a.bind( l32 );
+        a.mov( GRL( r1 ), x86::eax );
+        a.bind( done );
+        break;
+    }
+    default:
+        a.jmp( slow );      /* (not reached: decoder only sends the above) */
+        return;
+    }
+    emit_advance( a, L, ilc );
+}
+
+/*-------------------------------------------------------------------*/
+/* Stage 4: inline relative branches (z/Arch; PER known off).        */
+/*   BRC/BRCL: taken if m1 & (8 >> psw.cc); ilc = 4 / 6              */
+/*   BRCT/BRCTG: --GR_L(r1) / --GR_G(r1), taken if != 0; ilc = 4     */
+/*   not taken: ip += ilc                                            */
+/*   taken: SuccessfulRelativeBranch's in-page case only:            */
+/*     !execflag, -4096 < offset < 4096, aip <= target < aie,        */
+/*     BEAR = (aiv + (ip - aip)) & amask   (Set_BEAR_Reg with ip in  */
+/*     the aip page; anything else -> handler), ip = target          */
+/* On 'taken' this has stored everything (regs->ip = target) and     */
+/* jumps there; not taken it advances IP and jumps to 'post'.        */
+/*-------------------------------------------------------------------*/
+void emit_inline_branch( x86::Assembler& a, const HJIT_LAYOUT& L,
+                         const HJIT_INLINE& in, int ilc,
+                         const unsigned char* ip, Label slow,
+                         Label taken, Label post )
+{
+    auto GRL = [&]( int r ) { return x86::dword_ptr( REGS, (int32_t)( L.off_gr_l + 8 * r )); };
+    auto GRG = [&]( int r ) { return x86::qword_ptr( REGS, (int32_t)( L.off_gr   + 8 * r )); };
+    const unsigned char* target = ip + in.disp;
+    Label is_taken  = a.new_label();
+    Label not_taken = a.new_label();
+    const x86::Gp CNT = x86::r8;    /* new count (BRCT/BRCTG) */
+
+    /* Decide */
+    switch (in.op)
+    {
+    case HJIT_OP_BRC:
+    case HJIT_OP_BRCL:
+        if (in.r1 == 0)
+            a.jmp( not_taken );
+        else if (in.r1 == 15)
+            a.jmp( is_taken );
+        else
+        {
+            a.movzx( x86::ecx, x86::byte_ptr( REGS, (int32_t) L.off_cc ));
+            a.mov( x86::eax, 8 );
+            a.shr( x86::eax, x86::cl );
+            a.test( x86::eax, Imm( in.r1 ));
+            a.jnz( is_taken );
+            a.jmp( not_taken );
+        }
+        break;
+    case HJIT_OP_BRCT:
+        a.mov( CNT.r32(), GRL( in.r1 ));
+        a.sub( CNT.r32(), 1 );
+        a.jnz( is_taken );
+        a.mov( GRL( in.r1 ), CNT.r32() );
+        a.jmp( not_taken );
+        break;
+    case HJIT_OP_BRCTG:
+        a.mov( CNT, GRG( in.r1 ));
+        a.sub( CNT, 1 );
+        a.jnz( is_taken );
+        a.mov( GRG( in.r1 ), CNT );
+        a.jmp( not_taken );
+        break;
+    }
+
+    /* Taken: check the fast case, nothing stored yet */
+    a.bind( is_taken );
+    if (in.disp <= -4096 || in.disp >= 4096)
+        a.jmp( slow );
+    else
+    {
+        a.test( x86::byte_ptr( REGS, (int32_t) L.off_execflag ), Imm( L.execflag_mask ));
+        a.jnz( slow );
+        a.mov( x86::rsi, x86::qword_ptr( REGS, (int32_t) L.off_aip ));
+        a.mov( x86::rdx, Imm( (uint64_t)(uintptr_t) target ));
+        a.cmp( x86::rdx, x86::rsi );
+        a.jb( slow );
+        a.cmp( x86::rdx, x86::qword_ptr( REGS, (int32_t) L.off_aie ));
+        a.jae( slow );
+        a.mov( x86::rdi, Imm( (uint64_t)(uintptr_t) ip ));
+        a.sub( x86::rdi, x86::rsi );
+        a.cmp( x86::rdi, HJIT_Z_PAGE_BYTEMASK + 1 );
+        a.jae( slow );
+        a.add( x86::rdi, x86::qword_ptr( REGS, (int32_t) L.off_aiv ));
+        a.and_( x86::rdi, x86::qword_ptr( REGS, (int32_t) L.off_amask ));
+
+        /* Commit */
+        if (in.op == HJIT_OP_BRCT)  a.mov( GRL( in.r1 ), CNT.r32() );
+        if (in.op == HJIT_OP_BRCTG) a.mov( GRG( in.r1 ), CNT );
+        a.mov( x86::qword_ptr( REGS, (int32_t) L.off_bear ), x86::rdi );
+        a.mov( x86::qword_ptr( REGS, (int32_t) L.off_ip ), x86::rdx );
+        a.mov( x86::byte_ptr( REGS, (int32_t) L.off_ilc ), ilc );
+        a.jmp( taken );
+    }
+
+    /* Not taken */
+    a.bind( not_taken );
+    emit_advance( a, L, ilc );
+    a.jmp( post );
+}
+
 } // namespace
 
 extern "C" HJIT_CTX* hjit_create( const HJIT_LAYOUT* layout )
@@ -320,43 +533,98 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
     Label exits[ HJIT_MAX_BLOCK_INSTS + 1 ];
     for (int k = 0; k <= n; k++)
         exits[k] = a.new_label();
-    Label epilogue = a.new_label();
+    Label exit_count = a.new_label();   /* return DONE as is */
+    Label epilogue   = a.new_label();
+    Label top        = a.new_label();
 
-    const x86::Gp REGS = x86::rbx;
-    const x86::Gp IP   = x86::r12;
-
+    /* push x4 + sub 8: rsp 16-aligned at the handler calls */
     a.push( x86::rbx );
     a.push( x86::r12 );
+    a.push( x86::r13 );
+    a.push( x86::r14 );
     a.sub ( x86::rsp, 8 );
     a.mov ( REGS, x86::rdi );
+    a.mov ( BUDGET, x86::esi );
+    a.xor_( DONE, DONE );
     a.mov ( IP, Imm( (uint64_t)(uintptr_t) ips[0] ));
+    a.bind( top );
 
     uint64_t ninlined = 0;
 
     for (int k = 0; k < n; k++)
     {
         const bool inl_k = L.inline_ok && inl && inl[k].op != HJIT_OP_CALL;
-        Label slow = a.new_label();     /* (unused if !inl_k: harmless) */
+        Label slow = a.new_label();
         Label post = a.new_label();
 
         if (inl_k)
         {
             /* All instruction bytes unchanged? (operands are baked in) */
             const uint8_t* b = inl[k].bytes;
-            int32_t  w0 = (int32_t)( (uint32_t) b[0]        | (uint32_t) b[1] << 8
-                                   | (uint32_t) b[2] << 16  | (uint32_t) b[3] << 24 );
-            a.cmp( x86::dword_ptr( IP ), Imm( w0 ));
-            a.jne( exits[k] );
+            if (ilc[k] == 2)
+            {
+                a.cmp( x86::word_ptr( IP ), Imm( (int16_t) raw[k] ));
+                a.jne( exits[k] );
+            }
+            else
+            {
+                int32_t w0 = (int32_t)( (uint32_t) b[0]        | (uint32_t) b[1] << 8
+                                      | (uint32_t) b[2] << 16  | (uint32_t) b[3] << 24 );
+                a.cmp( x86::dword_ptr( IP ), Imm( w0 ));
+                a.jne( exits[k] );
+            }
             if (ilc[k] == 6)
             {
                 int16_t w1 = (int16_t)( (uint16_t) b[4] | (uint16_t)( b[5] << 8 ));
                 a.cmp( x86::word_ptr( IP, 4 ), Imm( w1 ));
                 a.jne( exits[k] );
             }
-            emit_inline_mem( a, L, inl[k], ilc[k], slow );
-            a.jmp( post );
+
+            /* PER active: the handler does it all */
+            a.test( x86::byte_ptr( REGS, (int32_t) L.off_permode ), Imm( L.permode_mask ));
+            a.jnz( slow );
+
+            switch (inl[k].op)
+            {
+            case HJIT_OP_L:  case HJIT_OP_ST:
+            case HJIT_OP_LG: case HJIT_OP_STG:
+                emit_inline_mem( a, L, inl[k], ilc[k], slow );
+                a.jmp( post );
+                break;
+
+            case HJIT_OP_BRC:  case HJIT_OP_BRCT:
+            case HJIT_OP_BRCTG: case HJIT_OP_BRCL:
+            {
+                const unsigned char* target = ips[k] + inl[k].disp;
+                const bool loop = (target == ips[0]);
+                Label taken = a.new_label();
+                emit_inline_branch( a, L, inl[k], ilc[k], ips[k], slow, taken, post );
+                /* (taken: regs->ip = target is done, IP not yet) */
+                a.bind( taken );
+                if (loop)
+                {
+                    /* Back to the top of this block, within budget */
+                    a.add( DONE, k + 1 );
+                    a.cmp( DONE, BUDGET );
+                    a.jge( exit_count );
+                    a.mov( IP, Imm( (uint64_t)(uintptr_t) ips[0] ));
+                    a.jmp( top );
+                }
+                else
+                    a.jmp( exits[k+1] );
+                break;
+            }
+
+            default:
+                emit_inline_reg( a, L, inl[k], ilc[k], slow );
+                a.jmp( post );
+                break;
+            }
+
             a.bind( slow );
             a.mov( x86::rax, Imm( (uint64_t)(uintptr_t) &ctx->stats.inline_slow ));
+            a.inc( x86::qword_ptr( x86::rax ));
+            a.mov( x86::rax, Imm( (uint64_t)(uintptr_t) &ctx->stats.inline_slow_op[ inl[k].op & 31 ] ));
             a.inc( x86::qword_ptr( x86::rax ));
             ninlined++;
         }
@@ -388,15 +656,20 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
         }
     }
 
+    /* exit_k: return DONE + k */
     for (int k = n; k >= 0; k--)
     {
         a.bind( exits[k] );
-        a.mov( x86::eax, k );
+        a.lea( x86::eax, x86::ptr( DONE.r64(), k ));
         a.jmp( epilogue );
     }
+    a.bind( exit_count );
+    a.mov( x86::eax, DONE );
 
     a.bind( epilogue );
     a.add( x86::rsp, 8 );
+    a.pop( x86::r14 );
+    a.pop( x86::r13 );
     a.pop( x86::r12 );
     a.pop( x86::rbx );
     a.ret();

@@ -60,49 +60,49 @@ int main( void )
 
     printf( "test 1: straight through\n" );
     memset( &r, 0, sizeof r ); r.ip = page+100; r.aie = page + 4096 - 5;
-    int k = fn( &r );
+    int k = fn( &r, 1000 );
     CHECK( k == 4, "returns 4" );
     CHECK( r.ip == page+114, "ip after block = 114" );
     CHECK( r.nlog == 4 && r.log[0] == 10100 && r.log[1] == 20102 && r.log[2] == 30106 && r.log[3] == 10112, "handlers called in order with right inst" );
 
     printf( "test 2: branch taken in 2nd instruction\n" );
     memset( &r, 0, sizeof r ); r.ip = page+100; r.aie = page + 4096 - 5;
-    k = fn( &r );   /* warm */
+    k = fn( &r, 1000 );   /* warm */
     memset( &r, 0, sizeof r ); r.ip = page+100; r.aie = page + 4096 - 5;
     /* make handler #2 branch: set branch_to after first call -> use a trick: */
     /* run first instr manually is not possible; instead branch on first    */
     r.branch_to = page + 2000;
-    k = fn( &r );
+    k = fn( &r, 1000 );
     CHECK( k == 1, "returns 1 (first instruction executed, branched)" );
     CHECK( r.ip == page+2000 && r.nlog == 1, "ip = branch target, only 1 handler ran" );
 
     printf( "test 3: aie invalidated (NULL) -> stop after first\n" );
     memset( &r, 0, sizeof r ); r.ip = page+100; r.aie = NULL;
-    k = fn( &r );
+    k = fn( &r, 1000 );
     CHECK( k == 1 && r.nlog == 1, "returns 1 when aie == NULL (first inst runs, caller checked)" );
 
     printf( "test 4: page end (aie) inside block\n" );
     memset( &r, 0, sizeof r ); r.ip = page+100; r.aie = page+106;
-    k = fn( &r );
+    k = fn( &r, 1000 );
     CHECK( k == 2 && r.ip == page+106, "stops when next ip >= aie" );
 
     printf( "test 5: opcode of 3rd instruction modified\n" );
     page[106] = 0xE4;
     memset( &r, 0, sizeof r ); r.ip = page+100; r.aie = page + 4096 - 5;
-    k = fn( &r );
+    k = fn( &r, 1000 );
     CHECK( k == 2 && r.ip == page+106 && r.nlog == 2, "exits before changed instruction" );
     page[106] = 0xE3;
 
     printf( "test 6: first opcode modified -> stale (0)\n" );
     page[101] = 0x13;
     memset( &r, 0, sizeof r ); r.ip = page+100; r.aie = page + 4096 - 5;
-    k = fn( &r );
+    k = fn( &r, 1000 );
     CHECK( k == 0 && r.nlog == 0 && r.ip == page+100, "returns 0, nothing executed" );
     page[101] = 0x12;
 
     printf( "test 7: transaction started by 2nd... (1st) instruction\n" );
     memset( &r, 0, sizeof r ); r.ip = page+100; r.aie = page + 4096 - 5; r.start_txn = 1;
-    k = fn( &r );
+    k = fn( &r, 1000 );
     CHECK( k == 1 && r.txf_tnd == 1, "exits after instruction that set txf_tnd" );
 
     printf( "test 8: slot/drop/flush\n" );
@@ -116,7 +116,7 @@ int main( void )
     CHECK( e->fn == NULL && ctx->stats.flushes == 1, "flush clears table" );
     fn = hjit_compile( ctx, 4, ips, raw, hs, ilc, NULL );
     memset( &r, 0, sizeof r ); r.ip = page+100; r.aie = page + 4096 - 5;
-    CHECK( fn && fn( &r ) == 4, "compile works again after flush" );
+    CHECK( fn && fn( &r, 1000 ) == 4, "compile works again after flush" );
 
     hjit_destroy( ctx );
     printf( fails ? "FAILED: %d\n" : "ALL PASSED\n", fails );
