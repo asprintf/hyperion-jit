@@ -210,7 +210,7 @@
               cpu, ctx->stats.links, ctx->stats.unlinks );
       {
           int op;
-          for (op = 0; op < 32; op++)
+          for (op = 0; op < 64; op++)
               if (ctx->stats.inline_slow_op[ op ])
                   logmsg( "HJIT: CPU %02X: inline op %d: %"PRIu64" fallbacks\n",
                           cpu, op, ctx->stats.inline_slow_op[ op ]);
@@ -2092,10 +2092,48 @@ static inline bool ARCH_DEP( hjit_ends_block )( const BYTE* ip )
 /* HJIT: can this instruction be generated inline? (z/Arch only)     */
 /* See emit_inline_mem in hjit.cpp for what the inline code does.    */
 /*-------------------------------------------------------------------*/
+/*-------------------------------------------------------------------*/
+/* HJIT: the handler a block calls for the instruction at p.         */
+/* E3/E7/EB/EC/ED (and z/Arch E6) are dispatched again by byte 5     */
+/* (opcode.c execute_opcode_xx________xx): the instruction bytes of  */
+/* a block are fixed (guards), so look the real handler up once.     */
+/*-------------------------------------------------------------------*/
+DEF_INST( execute_opcode_e3________xx );
+DEF_INST( execute_opcode_e6xx______xx );
+DEF_INST( execute_opcode_e7________xx );
+DEF_INST( execute_opcode_eb________xx );
+DEF_INST( execute_opcode_ec________xx );
+DEF_INST( execute_opcode_ed________xx );
+
+static inline INSTR_FUNC ARCH_DEP( hjit_handler )( REGS* regs,
+                                                   const INSTR_FUNC* oct,
+                                                   const BYTE* p )
+{
+    INSTR_FUNC f = oct[ fetch_hw( p ) ];
+#if ARCH_IDX == ARCH_900_IDX
+    if (ILC( p[0] ) == 6)       /* (p[5] is in the block's page) */
+    {
+        const INSTR_FUNC* t = NULL;
+        if      (f == ARCH_DEP( execute_opcode_e3________xx )) t = regs->ARCH_DEP( runtime_opcode_e3________xx );
+        else if (f == ARCH_DEP( execute_opcode_e6xx______xx )) t = regs->ARCH_DEP( runtime_opcode_e6xx______xx );
+        else if (f == ARCH_DEP( execute_opcode_e7________xx )) t = regs->ARCH_DEP( runtime_opcode_e7________xx );
+        else if (f == ARCH_DEP( execute_opcode_eb________xx )) t = regs->ARCH_DEP( runtime_opcode_eb________xx );
+        else if (f == ARCH_DEP( execute_opcode_ec________xx )) t = regs->ARCH_DEP( runtime_opcode_ec________xx );
+        else if (f == ARCH_DEP( execute_opcode_ed________xx )) t = regs->ARCH_DEP( runtime_opcode_ed________xx );
+        if (t && t[ p[5] ])
+            f = t[ p[5] ];
+    }
+#else
+    UNREFERENCED( regs );
+#endif
+    return f;
+}
+
 static inline void ARCH_DEP( hjit_decode_inline )( const BYTE* ip,
                                                    HJIT_INLINE* in )
 {
     memset( in, 0, sizeof( *in ));
+    memcpy( in->bytes, ip, ILC( ip[0] ));   /* (all archs: the guards) */
 #if ARCH_IDX == ARCH_900_IDX
     /* The backend hard-codes these; make sure they still hold */
     static_assert( TLB_PAGESHIFT      == HJIT_Z_TLB_SHIFT,      "TLB" );
@@ -2109,8 +2147,8 @@ static inline void ARCH_DEP( hjit_decode_inline )( const BYTE* ip,
     static_assert( sizeof( ((REGS*)0)->tlbID ) == 4, "tlbID" );
     static_assert( sizeof( ((REGS*)0)->psw.cc ) == 1, "cc" );
     static_assert( sizeof( ((REGS*)0)->bear ) == 8, "bear" );
+    static_assert( HJIT_OP_COUNT <= 64, "stats.inline_slow_op" );
 
-    memcpy( in->bytes, ip, ILC( ip[0] ));
     in->r1 = ip[1] >> 4;
     in->x2 = ip[1] & 0x0F;          /* (r2 for RR ops) */
 
@@ -2151,13 +2189,49 @@ static inline void ARCH_DEP( hjit_decode_inline )( const BYTE* ip,
         }
         return;
 
+    /* SI: op i2 b1d1 */
+    case 0x92: case 0x95: case 0x91: case 0x94: case 0x96: case 0x97:
+        switch (ip[0])
+        {
+        case 0x92: in->op = HJIT_OP_MVI; break;
+        case 0x95: in->op = HJIT_OP_CLI; break;
+        case 0x91: in->op = HJIT_OP_TM;  break;
+        case 0x94: in->op = HJIT_OP_NI;  break;
+        case 0x96: in->op = HJIT_OP_OI;  break;
+        case 0x97: in->op = HJIT_OP_XI;  break;
+        }
+        in->imm  = ip[1];
+        in->r1   = 0;
+        in->x2   = 0;
+        in->b2   = ip[2] >> 4;
+        in->disp = ((ip[2] & 0x0F) << 8) | ip[3];
+        return;
+
     case 0x41:  in->op = HJIT_OP_LA;   break;
     case 0x58:  in->op = HJIT_OP_L;    break;
     case 0x50:  in->op = HJIT_OP_ST;   break;
+    case 0x43:  in->op = HJIT_OP_IC;   break;
+    case 0x42:  in->op = HJIT_OP_STC;  break;
+    case 0x48:  in->op = HJIT_OP_LH;   break;
+    case 0x40:  in->op = HJIT_OP_STH;  break;
+    case 0x59:  in->op = HJIT_OP_C;    break;
+    case 0x55:  in->op = HJIT_OP_CL;   break;
+    case 0x5A:  in->op = HJIT_OP_A;    break;
+    case 0x5B:  in->op = HJIT_OP_S;    break;
+    case 0x54:  in->op = HJIT_OP_N;    break;
+    case 0x56:  in->op = HJIT_OP_O;    break;
+    case 0x57:  in->op = HJIT_OP_X;    break;
     case 0xE3:
-        if      (ip[5] == 0x04) in->op = HJIT_OP_LG;
-        else if (ip[5] == 0x24) in->op = HJIT_OP_STG;
-        else return;
+        switch (ip[5])
+        {
+        case 0x04: in->op = HJIT_OP_LG;   break;
+        case 0x24: in->op = HJIT_OP_STG;  break;
+        case 0x12: in->op = HJIT_OP_LT;   break;
+        case 0x02: in->op = HJIT_OP_LTG;  break;
+        case 0x14: in->op = HJIT_OP_LGF;  break;
+        case 0x16: in->op = HJIT_OP_LLGF; break;
+        default:   return;
+        }
         break;
     default:
         return;
@@ -2175,8 +2249,6 @@ static inline void ARCH_DEP( hjit_decode_inline )( const BYTE* ip,
             d |= (int32_t) 0xFFF00000;
         in->disp = d;
     }
-#else
-    UNREFERENCED( ip );
 #endif
 }
 
@@ -2200,7 +2272,7 @@ static void ARCH_DEP( hjit_build )( REGS* regs, const INSTR_FUNC* oct,
     {
         ips[n]      = p;
         memcpy( &raw[n], p, 2 );
-        handlers[n] = (HJIT_HANDLER) oct[ fetch_hw( p ) ];
+        handlers[n] = (HJIT_HANDLER) ARCH_DEP( hjit_handler )( regs, oct, p );
         ilc[n]      = ILC( p[0] );
         ARCH_DEP( hjit_decode_inline )( p, &inl[n] );
         n++;

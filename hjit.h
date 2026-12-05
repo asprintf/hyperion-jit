@@ -139,8 +139,34 @@ enum
     HJIT_OP_BRC,            /* A7x4  BRC  m1,ri2                     */
     HJIT_OP_BRCT,           /* A7x6  BRCT r1,ri2                     */
     HJIT_OP_BRCTG,          /* A7x7  BRCTG r1,ri2                    */
-    HJIT_OP_BRCL            /* C0x4  BRCL m1,ri2                     */
+    HJIT_OP_BRCL,           /* C0x4  BRCL m1,ri2                     */
+
+    /* Stage 5: more storage operands (same TLB fast path as L/ST)   */
+    HJIT_OP_IC,             /* 43    IC   r1,d2(x2,b2)   1 byte      */
+    HJIT_OP_STC,            /* 42    STC  r1,d2(x2,b2)   1 byte      */
+    HJIT_OP_LH,             /* 48    LH   r1,d2(x2,b2)   2 bytes     */
+    HJIT_OP_STH,            /* 40    STH  r1,d2(x2,b2)   2 bytes     */
+    HJIT_OP_C,              /* 59    C    r1,d2(x2,b2)   4 bytes     */
+    HJIT_OP_CL,             /* 55    CL   r1,d2(x2,b2)               */
+    HJIT_OP_A,              /* 5A    A    r1,d2(x2,b2)               */
+    HJIT_OP_S,              /* 5B    S    r1,d2(x2,b2)               */
+    HJIT_OP_N,              /* 54    N    r1,d2(x2,b2)               */
+    HJIT_OP_O,              /* 56    O    r1,d2(x2,b2)               */
+    HJIT_OP_X,              /* 57    X    r1,d2(x2,b2)               */
+    HJIT_OP_LT,             /* E3.12 LT   r1,d2(x2,b2)   4 bytes     */
+    HJIT_OP_LTG,            /* E3.02 LTG  r1,d2(x2,b2)   8 bytes     */
+    HJIT_OP_LGF,            /* E3.14 LGF  r1,d2(x2,b2)   4 bytes     */
+    HJIT_OP_LLGF,           /* E3.16 LLGF r1,d2(x2,b2)   4 bytes     */
+    /* SI: d1(b1),i2 -> b2 = b1, disp = d1, x2 = 0, imm = i2         */
+    HJIT_OP_MVI,            /* 92    MVI  d1(b1),i2      1 byte      */
+    HJIT_OP_CLI,            /* 95    CLI  d1(b1),i2                  */
+    HJIT_OP_TM,             /* 91    TM   d1(b1),i2                  */
+    HJIT_OP_NI,             /* 94    NI   d1(b1),i2   (interlocked)  */
+    HJIT_OP_OI,             /* 96    OI   d1(b1),i2   (interlocked)  */
+    HJIT_OP_XI,             /* 97    XI   d1(b1),i2   (interlocked)  */
+    HJIT_OP_COUNT
 };
+#define HJIT_OP_IS_BRANCH( op )  ((op) >= HJIT_OP_BRC && (op) <= HJIT_OP_BRCL)
 
 typedef struct HJIT_INLINE
 {
@@ -181,7 +207,7 @@ typedef struct HJIT_STATS
     uint64_t  interp_insts;   /* instructions interpreted by hjit_run*/
     uint64_t  inlined;        /* instructions compiled inline        */
     uint64_t  inline_slow;    /* inline code fell back to handler    */
-    uint64_t  inline_slow_op[ 32 ];   /* ... by HJIT_OP_xxx          */
+    uint64_t  inline_slow_op[ 64 ];   /* ... by HJIT_OP_xxx          */
 }
 HJIT_STATS;
 

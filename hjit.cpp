@@ -170,6 +170,167 @@ inline int32_t ctx_off( size_t off ) { return (int32_t) off; }
 #define CTXOFF( field )  ctx_off( offsetof( HJIT_CTX, field ))
 
 /*-------------------------------------------------------------------*/
+/* psw.cc = (a < b) ? 1 : (a > b) ? 2 : 0, from the flags of the     */
+/* preceding cmp/test. Clobbers al, cl.                              */
+/*-------------------------------------------------------------------*/
+void emit_cc( x86::Assembler& a, const HJIT_LAYOUT& L, bool is_signed );
+
+/*-------------------------------------------------------------------*/
+/* Stage 5: the access of the other storage-operand instructions.   */
+/* rax = host address of the operand (TLB hit, no page crossing).    */
+/* Mirrors the handlers (general1/2.c, esame.c):                     */
+/*   IC   GR_LHLCL(r1) = byte          STC  byte = GR_LHLCL(r1)      */
+/*   LH   GR_L(r1) = (S16) halfword    STH  halfword = GR_LHL(r1)    */
+/*   C/CL signed/unsigned compare GR_L(r1) : word                    */
+/*   A/S  add_signed/sub_signed, cc 3 on overflow; overflow with the */
+/*        FO mask on -> handler (program check)                     */
+/*   N/O/X GR_L(r1) op= word, cc = result != 0                       */
+/*   LT/LTG load, cc = sign      LGF/LLGF  GR_G = (S32)/(U32) word   */
+/*   MVI  byte = i2              CLI  unsigned compare byte : i2     */
+/*   TM   cc 0 all selected bits 0, 3 all 1, else 1                 */
+/*   NI/OI/XI H_ATOMIC_OP: interlocked, cc = result != 0             */
+/* Nothing is changed before the last check that can go to 'slow'.  */
+/*-------------------------------------------------------------------*/
+void emit_mem_op( x86::Assembler& a, const HJIT_LAYOUT& L,
+                  const HJIT_INLINE& in, Label slow, ColdList& cold )
+{
+    const x86::Gp EA = x86::rax;
+    auto GRL = [&]( int r ) { return x86::dword_ptr( REGS, (int32_t)( L.off_gr_l + 8 * r )); };
+    auto GRG = [&]( int r ) { return x86::qword_ptr( REGS, (int32_t)( L.off_gr   + 8 * r )); };
+    auto GRB = [&]( int r ) { return x86::byte_ptr ( REGS, (int32_t)( L.off_gr_l + 8 * r )); };
+    auto CC  = x86::byte_ptr( REGS, (int32_t) L.off_cc );
+    const int r1 = in.r1;
+    const uint8_t i2 = (uint8_t) in.imm;
+
+    switch (in.op)
+    {
+    case HJIT_OP_IC:
+        a.mov( x86::cl, x86::byte_ptr( EA ));
+        a.mov( GRB( r1 ), x86::cl );
+        break;
+    case HJIT_OP_STC:
+        a.mov( x86::cl, GRB( r1 ));
+        a.mov( x86::byte_ptr( EA ), x86::cl );
+        break;
+    case HJIT_OP_LH:
+        a.movzx( x86::ecx, x86::word_ptr( EA ));
+        a.rol  ( x86::cx, 8 );
+        a.movsx( x86::ecx, x86::cx );
+        a.mov  ( GRL( r1 ), x86::ecx );
+        break;
+    case HJIT_OP_STH:
+        a.movzx( x86::ecx, x86::word_ptr( REGS, (int32_t)( L.off_gr_l + 8 * r1 )));
+        a.rol  ( x86::cx, 8 );
+        a.mov  ( x86::word_ptr( EA ), x86::cx );
+        break;
+    case HJIT_OP_C:
+    case HJIT_OP_CL:
+        a.mov  ( x86::ecx, x86::dword_ptr( EA ));
+        a.bswap( x86::ecx );
+        a.mov  ( x86::edx, GRL( r1 ));
+        a.cmp  ( x86::edx, x86::ecx );
+        emit_cc( a, L, in.op == HJIT_OP_C );
+        break;
+    case HJIT_OP_A:
+    case HJIT_OP_S:
+    {
+        Label ovf = a.new_label(), done = a.new_label();
+        a.mov  ( x86::ecx, x86::dword_ptr( EA ));
+        a.bswap( x86::ecx );
+        a.mov  ( x86::edx, GRL( r1 ));
+        if (in.op == HJIT_OP_A) a.add( x86::edx, x86::ecx );
+        else                    a.sub( x86::edx, x86::ecx );
+        a.jo   ( ovf );
+        a.mov  ( GRL( r1 ), x86::edx );
+        a.test ( x86::edx, x86::edx );
+        emit_cc( a, L, true );
+        a.bind ( done );
+        cold.push_back( [&a, &L, ovf, done, slow, r1]
+        {
+            a.bind( ovf );
+            a.test( x86::byte_ptr( REGS, (int32_t) L.off_progmask ), Imm( L.fo_mask ));
+            a.jnz ( slow );
+            a.mov ( x86::dword_ptr( REGS, (int32_t)( L.off_gr_l + 8 * r1 )), x86::edx );
+            a.mov ( x86::byte_ptr( REGS, (int32_t) L.off_cc ), 3 );
+            a.jmp ( done );
+        });
+        break;
+    }
+    case HJIT_OP_N:
+    case HJIT_OP_O:
+    case HJIT_OP_X:
+        a.mov  ( x86::ecx, x86::dword_ptr( EA ));
+        a.bswap( x86::ecx );
+        if      (in.op == HJIT_OP_N) a.and_( GRL( r1 ), x86::ecx );
+        else if (in.op == HJIT_OP_O) a.or_ ( GRL( r1 ), x86::ecx );
+        else                         a.xor_( GRL( r1 ), x86::ecx );
+        a.setnz( x86::cl );
+        a.mov  ( CC, x86::cl );
+        break;
+    case HJIT_OP_LT:
+        a.mov  ( x86::ecx, x86::dword_ptr( EA ));
+        a.bswap( x86::ecx );
+        a.mov  ( GRL( r1 ), x86::ecx );
+        a.test ( x86::ecx, x86::ecx );
+        emit_cc( a, L, true );
+        break;
+    case HJIT_OP_LTG:
+        a.mov  ( x86::rcx, x86::qword_ptr( EA ));
+        a.bswap( x86::rcx );
+        a.mov  ( GRG( r1 ), x86::rcx );
+        a.test ( x86::rcx, x86::rcx );
+        emit_cc( a, L, true );
+        break;
+    case HJIT_OP_LGF:
+        a.mov   ( x86::ecx, x86::dword_ptr( EA ));
+        a.bswap ( x86::ecx );
+        a.movsxd( x86::rcx, x86::ecx );
+        a.mov   ( GRG( r1 ), x86::rcx );
+        break;
+    case HJIT_OP_LLGF:
+        a.mov  ( x86::ecx, x86::dword_ptr( EA ));
+        a.bswap( x86::ecx );              /* (zero-extends to rcx) */
+        a.mov  ( GRG( r1 ), x86::rcx );
+        break;
+    case HJIT_OP_MVI:
+        a.mov( x86::byte_ptr( EA ), i2 );
+        break;
+    case HJIT_OP_CLI:
+        a.cmp( x86::byte_ptr( EA ), i2 );
+        emit_cc( a, L, false );
+        break;
+    case HJIT_OP_TM:
+        if (i2 == 0)
+            a.mov( CC, 0 );             /* (the access checks still ran) */
+        else
+        {
+            a.movzx( x86::ecx, x86::byte_ptr( EA ));
+            a.and_ ( x86::ecx, i2 );
+            a.setnz( x86::dl );             /* 1 if any selected bit */
+            a.movzx( x86::edx, x86::dl );
+            a.mov  ( x86::eax, 3 );
+            a.cmp  ( x86::ecx, i2 );
+            a.cmove( x86::edx, x86::eax );  /* all selected bits: 3 */
+            a.mov  ( CC, x86::dl );
+        }
+        break;
+    case HJIT_OP_NI:
+    case HJIT_OP_OI:
+    case HJIT_OP_XI:
+        a.lock();
+        if      (in.op == HJIT_OP_NI) a.and_( x86::byte_ptr( EA ), i2 );
+        else if (in.op == HJIT_OP_OI) a.or_ ( x86::byte_ptr( EA ), i2 );
+        else                          a.xor_( x86::byte_ptr( EA ), i2 );
+        a.setnz( x86::cl );
+        a.mov  ( CC, x86::cl );
+        break;
+    default:
+        a.jmp( slow );      /* (not reached: decoder only sends the above) */
+        break;
+    }
+}
+
+/*-------------------------------------------------------------------*/
 /* Stage 3: inline L / ST / LG / STG (z/Architecture).               */
 /*                                                                   */
 /* Mirrors, for the TLB-hit case only, what the handler does:        */
@@ -191,14 +352,28 @@ inline int32_t ctx_off( size_t off ) { return (int32_t) off; }
 /* calls the real handler. Clobbers rax rcx rdx rsi rdi only.        */
 /*-------------------------------------------------------------------*/
 void emit_inline_mem( x86::Assembler& a, const HJIT_LAYOUT& L,
-                      const HJIT_INLINE& in, Label slow )
+                      const HJIT_INLINE& in, Label slow, ColdList& cold )
 {
     const x86::Gp EA   = x86::rax;
     const x86::Gp CRN  = x86::rcx;
     const x86::Gp IX   = x86::rdx;
 
-    const bool    is_store = (in.op == HJIT_OP_ST || in.op == HJIT_OP_STG);
-    const int     len      = (in.op == HJIT_OP_LG || in.op == HJIT_OP_STG) ? 8 : 4;
+    /* Operand length and kind of access (as the handler's MADDR) */
+    int  len      = 4;
+    bool is_store = false;
+    switch (in.op)
+    {
+    case HJIT_OP_LG:  case HJIT_OP_LTG:                  len = 8; break;
+    case HJIT_OP_STG:                    is_store = true; len = 8; break;
+    case HJIT_OP_ST:                     is_store = true;          break;
+    case HJIT_OP_LH:                                      len = 2; break;
+    case HJIT_OP_STH:                    is_store = true; len = 2; break;
+    case HJIT_OP_IC:  case HJIT_OP_CLI: case HJIT_OP_TM:  len = 1; break;
+    case HJIT_OP_STC: case HJIT_OP_MVI:
+    case HJIT_OP_NI:  case HJIT_OP_OI:  case HJIT_OP_XI:
+                                         is_store = true; len = 1; break;
+    default: break;
+    }
     const uint8_t acc      = is_store ? HJIT_ACC_WRITE : HJIT_ACC_READ;
 
     Label asd_ok = a.new_label();
@@ -214,11 +389,14 @@ void emit_inline_mem( x86::Assembler& a, const HJIT_LAYOUT& L,
         a.add( EA, x86::qword_ptr( REGS, R( L.off_gr + 8 * in.b2 )));
     a.and_( EA, x86::qword_ptr( REGS, R( L.off_amask )));
 
-    /* Crosses a page? */
-    a.mov( x86::ecx, x86::eax );
-    a.and_( x86::ecx, HJIT_Z_PAGE_BYTEMASK );
-    a.cmp( x86::ecx, HJIT_Z_PAGE_BYTEMASK + 1 - len );
-    a.ja( slow );
+    /* Crosses a page? (a single byte never does) */
+    if (len > 1)
+    {
+        a.mov( x86::ecx, x86::eax );
+        a.and_( x86::ecx, HJIT_Z_PAGE_BYTEMASK );
+        a.cmp( x86::ecx, HJIT_Z_PAGE_BYTEMASK + 1 - len );
+        a.ja( slow );
+    }
 
     /* aea_crn = AEA_AR( b2 ) (b2 < USE_ARMODE always) */
     a.movsxd( CRN, x86::dword_ptr( REGS, R( L.off_aea_ar + 4 * (5 + in.b2) )));
@@ -290,6 +468,9 @@ void emit_inline_mem( x86::Assembler& a, const HJIT_LAYOUT& L,
         a.mov( x86::rcx, x86::qword_ptr( REGS, R( L.off_gr + 8 * in.r1 )));
         a.bswap( x86::rcx );
         a.mov( x86::qword_ptr( EA ), x86::rcx );
+        break;
+    default:
+        emit_mem_op( a, L, in, slow, cold );
         break;
     }
     /* (INST_UPDATE_PSW: lazily, see the top of this file) */
@@ -727,13 +908,22 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
     for (int k = 0; k < n; k++)
     {
         is_inl[k] = L.inline_ok && inl && inl[k].op != HJIT_OP_CALL;
-        if (is_inl[k] && inl[k].op >= HJIT_OP_BRC)
+        if (is_inl[k] && HJIT_OP_IS_BRANCH( inl[k].op ))
             any_branch = true;
     }
     /* May instruction k store (into this block's own code)? */
     auto may_store = [&]( int k )
     {
-        return !is_inl[k] || inl[k].op == HJIT_OP_ST || inl[k].op == HJIT_OP_STG;
+        if (!is_inl[k])
+            return true;
+        switch (inl[k].op)
+        {
+        case HJIT_OP_ST:  case HJIT_OP_STG: case HJIT_OP_STC: case HJIT_OP_STH:
+        case HJIT_OP_MVI: case HJIT_OP_NI:  case HJIT_OP_OI:  case HJIT_OP_XI:
+            return true;
+        default:
+            return false;
+        }
     };
 
     Block* blk = new (std::nothrow) Block();
@@ -854,14 +1044,20 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
         /* Group start: compare the bytes of the instructions up to   */
         /* and including the next one that may store, as compiled.    */
         /* Inline instructions: all bytes (operands are baked in);    */
-        /* handler calls: the first two (the handler choice).         */
+        /* handler calls: the bytes that chose the handler: the first */
+        /* two, all six for E3/E6/E7/EB/EC/ED (byte 5: cpu.c          */
+        /* hjit_handler). A handler call ends its group (may_store).  */
         if (k == 0 || may_store( k - 1 ))
         {
             unsigned char buf[ 6 * HJIT_MAX_BLOCK_INSTS ];
             int len = 0;
             for (int j = k; j < n; j++)
             {
-                if (is_inl[j])
+                const unsigned char op0 = (unsigned char)( raw[j] & 0xFF );
+                const bool two_level = ilc[j] == 6 && inl
+                    && (op0 == 0xE3 || op0 == 0xE6 || op0 == 0xE7
+                     || op0 == 0xEB || op0 == 0xEC || op0 == 0xED);
+                if (is_inl[j] || two_level)
                 {
                     std::memcpy( buf + len, inl[j].bytes, ilc[j] );
                     len += ilc[j];
@@ -928,9 +1124,14 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
         const HJIT_INLINE& in = inl[k];
         switch (in.op)
         {
-        case HJIT_OP_L:  case HJIT_OP_ST:
-        case HJIT_OP_LG: case HJIT_OP_STG:
-            emit_inline_mem( a, L, in, SLOW( k ));
+        case HJIT_OP_L:   case HJIT_OP_ST:  case HJIT_OP_LG:  case HJIT_OP_STG:
+        case HJIT_OP_IC:  case HJIT_OP_STC: case HJIT_OP_LH:  case HJIT_OP_STH:
+        case HJIT_OP_C:   case HJIT_OP_CL:  case HJIT_OP_A:   case HJIT_OP_S:
+        case HJIT_OP_N:   case HJIT_OP_O:   case HJIT_OP_X:
+        case HJIT_OP_LT:  case HJIT_OP_LTG: case HJIT_OP_LGF: case HJIT_OP_LLGF:
+        case HJIT_OP_MVI: case HJIT_OP_CLI: case HJIT_OP_TM:
+        case HJIT_OP_NI:  case HJIT_OP_OI:  case HJIT_OP_XI:
+            emit_inline_mem( a, L, in, SLOW( k ), cold );
             break;
 
         case HJIT_OP_BRC:   case HJIT_OP_BRCL:
@@ -1076,7 +1277,7 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
             continue;
         a.bind( slow[k] );
         a.inc ( x86::qword_ptr( CTX, s_all ));
-        a.inc ( x86::qword_ptr( CTX, CTXOFF( stats.inline_slow_op ) + 8 * (inl[k].op & 31) ));
+        a.inc ( x86::qword_ptr( CTX, CTXOFF( stats.inline_slow_op ) + 8 * (inl[k].op & 63) ));
         emit_call( a, L, ctx, handlers[k], ilc[k], off( ips[k] ), XRAW( k + 1 ), false, false );
         a.jmp ( inst[k+1] );
     }
