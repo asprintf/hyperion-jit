@@ -164,6 +164,11 @@ enum
     HJIT_OP_NI,             /* 94    NI   d1(b1),i2   (interlocked)  */
     HJIT_OP_OI,             /* 96    OI   d1(b1),i2   (interlocked)  */
     HJIT_OP_XI,             /* 97    XI   d1(b1),i2   (interlocked)  */
+    /* RS / RSY: r1, r3 in imm, b2, disp; x2 = 0 (no index)          */
+    HJIT_OP_STM,            /* 90    STM  r1,r3,d2(b2)   4 per reg   */
+    HJIT_OP_LM,             /* 98    LM   r1,r3,d2(b2)               */
+    HJIT_OP_STMG,           /* EB.24 STMG r1,r3,d2(b2)   8 per reg   */
+    HJIT_OP_LMG,            /* EB.04 LMG  r1,r3,d2(b2)               */
     HJIT_OP_COUNT
 };
 #define HJIT_OP_IS_BRANCH( op )  ((op) >= HJIT_OP_BRC && (op) <= HJIT_OP_BRCL)

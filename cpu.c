@@ -2207,6 +2207,29 @@ static inline void ARCH_DEP( hjit_decode_inline )( const BYTE* ip,
         in->disp = ((ip[2] & 0x0F) << 8) | ip[3];
         return;
 
+    /* RS: op r1r3 b2d2; RSY: EB r1r3 b2dl dh op (no index reg) */
+    case 0x90: case 0x98: case 0xEB:
+        if (ip[0] == 0xEB)
+        {
+            if      (ip[5] == 0x24) in->op = HJIT_OP_STMG;
+            else if (ip[5] == 0x04) in->op = HJIT_OP_LMG;
+            else return;
+        }
+        else
+            in->op = (ip[0] == 0x90) ? HJIT_OP_STM : HJIT_OP_LM;
+        in->imm  = ip[1] & 0x0F;    /* r3 */
+        in->x2   = 0;
+        in->b2   = ip[2] >> 4;
+        in->disp = ((ip[2] & 0x0F) << 8) | ip[3];
+        if (ip[0] == 0xEB)
+        {
+            int32_t d = in->disp | ((int32_t) ip[4] << 12);
+            if (d & 0x80000)
+                d |= (int32_t) 0xFFF00000;
+            in->disp = d;
+        }
+        return;
+
     case 0x41:  in->op = HJIT_OP_LA;   break;
     case 0x58:  in->op = HJIT_OP_L;    break;
     case 0x50:  in->op = HJIT_OP_ST;   break;

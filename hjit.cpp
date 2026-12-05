@@ -189,6 +189,9 @@ void emit_cc( x86::Assembler& a, const HJIT_LAYOUT& L, bool is_signed );
 /*   MVI  byte = i2              CLI  unsigned compare byte : i2     */
 /*   TM   cc 0 all selected bits 0, 3 all 1, else 1                 */
 /*   NI/OI/XI H_ATOMIC_OP: interlocked, cc = result != 0             */
+/*   STM/LM   GR_L((r1+i)&15) <-> word i, i = 0..(r3-r1)&15          */
+/*   STMG/LMG the same with GR_G and doublewords (the whole operand  */
+/*        is in one page here; crossing ones go to the handler)      */
 /* Nothing is changed before the last check that can go to 'slow'.  */
 /*-------------------------------------------------------------------*/
 void emit_mem_op( x86::Assembler& a, const HJIT_LAYOUT& L,
@@ -314,6 +317,25 @@ void emit_mem_op( x86::Assembler& a, const HJIT_LAYOUT& L,
             a.mov  ( CC, x86::dl );
         }
         break;
+    case HJIT_OP_STM:
+    case HJIT_OP_LM:
+    case HJIT_OP_STMG:
+    case HJIT_OP_LMG:
+    {
+        const int  cnt = ((in.imm - r1) & 15) + 1;
+        const bool g   = (in.op == HJIT_OP_STMG || in.op == HJIT_OP_LMG);
+        const bool st  = (in.op == HJIT_OP_STM  || in.op == HJIT_OP_STMG);
+        const x86::Gp t = g ? x86::rcx : x86::ecx;
+        for (int i = 0; i < cnt; i++)
+        {
+            const int r = (r1 + i) & 15;
+            auto M  = g ? x86::qword_ptr( EA, 8 * i ) : x86::dword_ptr( EA, 4 * i );
+            auto GR = g ? GRG( r ) : GRL( r );
+            if (st) { a.mov( t, GR ); a.bswap( t ); a.mov( M, t ); }
+            else    { a.mov( t, M );  a.bswap( t ); a.mov( GR, t ); }
+        }
+        break;
+    }
     case HJIT_OP_NI:
     case HJIT_OP_OI:
     case HJIT_OP_XI:
@@ -372,6 +394,10 @@ void emit_inline_mem( x86::Assembler& a, const HJIT_LAYOUT& L,
     case HJIT_OP_STC: case HJIT_OP_MVI:
     case HJIT_OP_NI:  case HJIT_OP_OI:  case HJIT_OP_XI:
                                          is_store = true; len = 1; break;
+    case HJIT_OP_STM:  is_store = true; len = 4 * (((in.imm - in.r1) & 15) + 1); break;
+    case HJIT_OP_LM:                    len = 4 * (((in.imm - in.r1) & 15) + 1); break;
+    case HJIT_OP_STMG: is_store = true; len = 8 * (((in.imm - in.r1) & 15) + 1); break;
+    case HJIT_OP_LMG:                   len = 8 * (((in.imm - in.r1) & 15) + 1); break;
     default: break;
     }
     const uint8_t acc      = is_store ? HJIT_ACC_WRITE : HJIT_ACC_READ;
@@ -920,6 +946,7 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
         {
         case HJIT_OP_ST:  case HJIT_OP_STG: case HJIT_OP_STC: case HJIT_OP_STH:
         case HJIT_OP_MVI: case HJIT_OP_NI:  case HJIT_OP_OI:  case HJIT_OP_XI:
+        case HJIT_OP_STM: case HJIT_OP_STMG:
             return true;
         default:
             return false;
@@ -1131,6 +1158,7 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
         case HJIT_OP_LT:  case HJIT_OP_LTG: case HJIT_OP_LGF: case HJIT_OP_LLGF:
         case HJIT_OP_MVI: case HJIT_OP_CLI: case HJIT_OP_TM:
         case HJIT_OP_NI:  case HJIT_OP_OI:  case HJIT_OP_XI:
+        case HJIT_OP_STM: case HJIT_OP_LM:  case HJIT_OP_STMG: case HJIT_OP_LMG:
             emit_inline_mem( a, L, in, SLOW( k ), cold );
             break;
 
