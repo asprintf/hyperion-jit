@@ -31,7 +31,7 @@
 extern "C" {
 #endif
 
-#define HJIT_TABLE_BITS        18     /* 256K slots, ~6 MB per CPU    */
+#define HJIT_TABLE_BITS        18     /* 256K slots, 8 MB per CPU     */
 #define HJIT_TABLE_SIZE        (1u << HJIT_TABLE_BITS)
 #define HJIT_HOT_THRESHOLD     1000   /* default visits before compile*/
                                       /* (env HERCULES_JIT_HOT)       */
@@ -188,6 +188,9 @@ typedef struct HJIT_ENTRY
 {
     const unsigned char*  ip;     /* mainstor address of block start */
     HJIT_BLOCK            fn;     /* compiled code or NULL           */
+    const void*           chain;  /* fn's chain entry (or NULL): the */
+                                  /* block lookup in generated code  */
+                                  /* reads ip and chain (32 bytes)   */
     uint32_t              hits;   /* not compiled: visits so far;    */
                                   /* compiled: credit against        */
                                   /* eviction (see hjit_run)         */
@@ -205,6 +208,8 @@ typedef struct HJIT_STATS
     uint64_t  collisions;     /* visits refused by a compiled block  */
     uint64_t  links;          /* block exits patched to jump to the  */
                               /* next block directly (chaining)      */
+    uint64_t  lookup_hits;    /* branch in generated code found its  */
+    uint64_t  lookup_misses;  /* target block (or not: back to C)    */
     uint64_t  unlinks;        /* links undone (target dropped)       */
     uint64_t  flushes;        /* full flushes                        */
     uint64_t  block_runs;     /* block executions                    */
@@ -224,7 +229,7 @@ typedef struct HJIT_CTX
     void*        last_exit;   /* chainable exit the last block left  */
                               /* through (backend data) or NULL      */
     int        (*enter)( void* regs, int budget, HJIT_BLOCK fn );
-    void*        glue[3];     /* backend: [0] = handler-call checker */
+    void*        glue[3];     /* backend: [0] = block lookup         */
     void*        priv;        /* backend state (asmjit runtime)      */
     HJIT_STATS   stats;
     uint16_t     heat [ HJIT_HEAT_SIZE ];  /* recent visits by hash */
@@ -244,6 +249,9 @@ static inline int hjit_enter( HJIT_CTX* ctx, void* regs, int budget, HJIT_BLOCK 
 /* chainable exit (ctx->last_exit) leading to e->ip, patch that exit  */
 /* to jump straight into e's code. Always clears ctx->last_exit.      */
 void       hjit_link   ( HJIT_CTX* ctx, HJIT_ENTRY* e );
+
+/* The chain entry of a compiled block (for HJIT_ENTRY.chain)        */
+const void* hjit_chain_entry( HJIT_CTX* ctx, HJIT_BLOCK fn );
 void       hjit_destroy( HJIT_CTX* ctx );
 void       hjit_flush  ( HJIT_CTX* ctx );              /* drop all   */
 void       hjit_drop   ( HJIT_CTX* ctx, HJIT_ENTRY* e );/* drop one  */

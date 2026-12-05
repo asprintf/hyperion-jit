@@ -206,8 +206,10 @@
               cpu, ctx->stats.block_runs, ctx->stats.block_insts,
               ctx->stats.interp_insts, ctx->stats.inlined,
               ctx->stats.inline_slow );
-      logmsg( "HJIT: CPU %02X: %"PRIu64" links, %"PRIu64" unlinks\n",
-              cpu, ctx->stats.links, ctx->stats.unlinks );
+      logmsg( "HJIT: CPU %02X: %"PRIu64" links, %"PRIu64" unlinks, "
+              "lookups %"PRIu64" hit, %"PRIu64" missed\n",
+              cpu, ctx->stats.links, ctx->stats.unlinks,
+              ctx->stats.lookup_hits, ctx->stats.lookup_misses );
       {
           int op;
           for (op = 0; op < 64; op++)
@@ -2305,6 +2307,7 @@ static void ARCH_DEP( hjit_build )( REGS* regs, const INSTR_FUNC* oct,
     }
 
     e->fn    = n ? hjit_compile( ctx, n, ips, raw, handlers, ilc, inl ) : NULL;
+    e->chain = e->fn ? hjit_chain_entry( ctx, e->fn ) : NULL;
     e->ninst = e->fn ? n : 0;
     e->hits  = e->fn ? HJIT_CREDIT_INIT : 0;
 }

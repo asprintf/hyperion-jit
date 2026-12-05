@@ -17,9 +17,10 @@
 /* Shared glue, one copy per CPU context (gen_glue):                 */
 /*   enter( regs, budget, block ): saves registers, sets them up,    */
 /*     returns 0 when PER or EX is active, else 'call block'.        */
-/*   checker, called right after each handler call (r12 = expected */
-/*     next ip): returns 1 only if regs->ip == r12, still < aie and  */
-/*     no transaction began.                                         */
+/*   lookup, jumped to when a handler branched (r13d = done): the   */
+/*     block table entry for regs->ip; if it is compiled and in the  */
+/*     current instruction page, jump to its chain entry, else      */
+/*     return r13d (back to hjit_run).                               */
 /*                                                                   */
 /* A block:                                                          */
 /*   entry:  rbp = ips[0]; (aip == our page?); jmp top               */
@@ -615,17 +616,17 @@ void emit_inline_reg( x86::Assembler& a, const HJIT_LAYOUT& L,
 }
 
 /*-------------------------------------------------------------------*/
-/* Handler call: regs->ip = inst; handler( inst, regs ); then the    */
-/* shared checker (see gen_glue). Leaves only on 'fail' unless the   */
-/* interpreter would go on sequentially. Both calls are direct, one  */
-/* call site per instruction: a single shared indirect 'call rax'    */
+/* Handler call: regs->ip = inst; handler( inst, regs ); then checks */
+/* inline. Goes on only if the interpreter would go on sequentially: */
+/* to 'branched' if the handler changed regs->ip, else to 'fail'.    */
+/* One direct call per site: a single shared indirect 'call rax'    */
 /* (tried before) is predicted badly and cost ~25% on handler-heavy  */
 /* code. (asmjit makes 'call imm' rel32, or goes through an address  */
 /* table if the target is too far away.)                             */
 /*-------------------------------------------------------------------*/
 void emit_call( x86::Assembler& a, const HJIT_LAYOUT& L, HJIT_CTX* ctx,
                 HJIT_HANDLER handler, int ilc, int32_t inst_off, Label fail,
-                bool ip_stored, bool may_tbegin )
+                Label branched, bool ip_stored, bool may_tbegin )
 {
     (void) ctx;
     a.lea ( x86::rdi, x86::ptr( IP, inst_off ));
@@ -635,7 +636,7 @@ void emit_call( x86::Assembler& a, const HJIT_LAYOUT& L, HJIT_CTX* ctx,
     a.lea ( NEXT, x86::ptr( IP, inst_off + ilc ));
     a.call( Imm( (uint64_t)(uintptr_t) handler ));
     a.cmp ( x86::qword_ptr( REGS, (int32_t) L.off_ip ), NEXT );
-    a.jne ( fail );
+    a.jne ( branched );
     a.cmp ( NEXT, x86::qword_ptr( REGS, (int32_t) L.off_aie ));
     a.jae ( fail );
     /* Only TBEGIN/TBEGINC raise the transaction depth (transact.c:  */
@@ -650,7 +651,7 @@ void emit_call( x86::Assembler& a, const HJIT_LAYOUT& L, HJIT_CTX* ctx,
 
 } // namespace
 
-/* Shared glue for one context: 'enter' and the three call helpers  */
+/* Shared glue for one context: 'enter' and the block lookup       */
 /* (again after every hjit_flush: rt.reset frees all code)           */
 static bool gen_glue( HJIT_CTX* ctx );
 
@@ -737,23 +738,39 @@ static bool gen_glue( HJIT_CTX* ctx )
     a.xor_( x86::eax, x86::eax );
     a.jmp ( out );
 
-    /* checker: r12 = expected next ip (see emit_call) */
-    Label checker = a.new_label(), fail = a.new_label();
+    /* lookup (jumped to from a block, r13d = instructions done):   */
+    /* regs->ip in the current instruction page (aip) and its slot  */
+    /* (hjit_slot's hash) holds a compiled block for exactly that   */
+    /* ip: go to its chain entry, which checks budget and ip < aie. */
+    /* (A handler that branched out of the page has reset aie or    */
+    /* aip: no match then.)                                         */
+    static_assert( sizeof( HJIT_ENTRY ) == 32, "lookup: shl 5" );
+    Label lookup = a.new_label(), miss = a.new_label();
+    const int32_t tab = (int32_t) offsetof( HJIT_CTX, table );
     a.align( AlignMode::kCode, 16 );
-    a.bind( checker );
-    a.cmp ( x86::qword_ptr( REGS, (int32_t) L.off_ip ), NEXT );
-    a.jne ( fail );
-    a.cmp ( NEXT, x86::qword_ptr( REGS, (int32_t) L.off_aie ));
-    a.jae ( fail );
-    if (L.off_txf_tnd != HJIT_NO_OFFSET)
-    {
-        a.cmp( x86::byte_ptr( REGS, (int32_t) L.off_txf_tnd ), 0 );
-        a.jne( fail );
-    }
-    a.mov ( x86::eax, 1 );
-    a.ret ();
-    a.bind( fail );
-    a.xor_( x86::eax, x86::eax );
+    a.bind( lookup );
+    a.mov ( x86::rax, x86::qword_ptr( REGS, (int32_t) L.off_ip ));
+    a.mov ( x86::rcx, x86::rax );
+    a.and_( x86::rcx, Imm( -4096 ));
+    a.cmp ( x86::rcx, x86::qword_ptr( REGS, (int32_t) L.off_aip ));
+    a.jne ( miss );
+    a.mov ( x86::rcx, x86::rax );
+    a.shr ( x86::rcx, 1 );
+    a.mov ( x86::rdx, x86::rax );
+    a.shr ( x86::rdx, 1 + HJIT_TABLE_BITS );
+    a.xor_( x86::rcx, x86::rdx );
+    a.and_( x86::ecx, HJIT_TABLE_SIZE - 1 );
+    a.shl ( x86::rcx, 5 );
+    a.cmp ( x86::rax, x86::qword_ptr( CTX, x86::rcx, 0, tab + (int32_t) offsetof( HJIT_ENTRY, ip )));
+    a.jne ( miss );
+    a.mov ( x86::rcx, x86::qword_ptr( CTX, x86::rcx, 0, tab + (int32_t) offsetof( HJIT_ENTRY, chain )));
+    a.test( x86::rcx, x86::rcx );
+    a.jz  ( miss );
+    a.inc ( x86::qword_ptr( CTX, CTXOFF( stats.lookup_hits )));
+    a.jmp ( x86::rcx );
+    a.bind( miss );
+    a.inc ( x86::qword_ptr( CTX, CTXOFF( stats.lookup_misses )));
+    a.mov ( x86::eax, DONE );
     a.ret ();
 
     if (eh.failed)
@@ -762,7 +779,7 @@ static bool gen_glue( HJIT_CTX* ctx )
     if (be->rt.add( &base, &code ) != Error::kOk)
         return false;
     unsigned char* b = static_cast<unsigned char*>( base );
-    ctx->glue[0] = b + code.label_offset_from_base( checker );
+    ctx->glue[0] = b + code.label_offset_from_base( lookup );
     ctx->enter = reinterpret_cast<int (*)( void*, int, HJIT_BLOCK )>(
                      b + code.label_offset_from_base( enter ));
     perfmap_add( base, code.code_size(), nullptr, 0 );
@@ -818,6 +835,14 @@ static void free_block( HJIT_CTX* ctx, void* fn )
     ctx->last_exit = nullptr;   /* (it might have pointed into b) */
 }
 
+extern "C" const void* hjit_chain_entry( HJIT_CTX* ctx, HJIT_BLOCK fn )
+{
+    Backend* be = backend( ctx );
+    auto it = be->blocks.find( (void*) fn );
+    return it == be->blocks.end() ? nullptr
+                                  : it->second->code + it->second->chain_off;
+}
+
 extern "C" void hjit_drop( HJIT_CTX* ctx, HJIT_ENTRY* e )
 {
     if (e->fn)
@@ -825,6 +850,7 @@ extern "C" void hjit_drop( HJIT_CTX* ctx, HJIT_ENTRY* e )
         free_block( ctx, (void*) e->fn );
         e->fn = nullptr;
     }
+    e->chain = nullptr;
     e->hits  = 0;
     e->ninst = 0;
 }
@@ -969,12 +995,15 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
 
     Label xsync[ HJIT_MAX_BLOCK_INSTS + 1 ];  /* store ip(k), return k  */
     Label xraw [ HJIT_MAX_BLOCK_INSTS + 1 ];  /* return k (after calls) */
+    Label xlook[ HJIT_MAX_BLOCK_INSTS + 1 ];  /* k done, handler branched */
+    void* const glue_lookup = ctx->glue[0];   /* (NULL: glue failed)     */
     Label inst [ HJIT_MAX_BLOCK_INSTS + 1 ];
     Label slow [ HJIT_MAX_BLOCK_INSTS ];
     for (int k = 0; k <= n; k++)
     {
         xsync[k] = a.new_label();
         xraw [k] = a.new_label();
+        xlook[k] = a.new_label();
         inst [k] = a.new_label();
         if (k < n)
             slow[k] = a.new_label();
@@ -982,9 +1011,11 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
     /* Exits and slow paths are only emitted if something jumps there */
     bool  used_xsync[ HJIT_MAX_BLOCK_INSTS + 1 ] = {};
     bool  used_xraw [ HJIT_MAX_BLOCK_INSTS + 1 ] = {};
+    bool  used_xlook[ HJIT_MAX_BLOCK_INSTS + 1 ] = {};
     bool  used_slow [ HJIT_MAX_BLOCK_INSTS ]     = {};
     auto  XSYNC = [&]( int k ) { used_xsync[k] = true; return xsync[k]; };
     auto  XRAW  = [&]( int k ) { used_xraw [k] = true; return xraw [k]; };
+    auto  XLOOK = [&]( int k ) { used_xlook[k] = true; return xlook[k]; };
     auto  SLOW  = [&]( int k ) { used_slow [k] = true; return slow [k]; };
     Label xtop        = a.new_label();        /* store ip(0), return  */
     Label top         = inst[0];
@@ -1142,6 +1173,7 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
             const unsigned char b0 = (unsigned char)( raw[k] & 0xFF );   /* (raw: */
             const unsigned char b1 = (unsigned char)( raw[k] >> 8 );     /* bytes */
             emit_call( a, L, ctx, handlers[k], ilc[k], off( ips[k] ), XRAW( k + 1 ),
+                       glue_lookup ? XLOOK( k + 1 ) : XRAW( k + 1 ),
                        k > 0 && !is_inl[k-1],                           /* as in */
                        b0 == 0xE5 && (b1 == 0x60 || b1 == 0x61) );      /* mem)  */
             continue;
@@ -1306,7 +1338,8 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
         a.bind( slow[k] );
         a.inc ( x86::qword_ptr( CTX, s_all ));
         a.inc ( x86::qword_ptr( CTX, CTXOFF( stats.inline_slow_op ) + 8 * (inl[k].op & 63) ));
-        emit_call( a, L, ctx, handlers[k], ilc[k], off( ips[k] ), XRAW( k + 1 ), false, false );
+        emit_call( a, L, ctx, handlers[k], ilc[k], off( ips[k] ), XRAW( k + 1 ), XRAW( k + 1 ),
+                   false, false );
         a.jmp ( inst[k+1] );
     }
 
@@ -1333,6 +1366,15 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
         a.bind( xraw[k] );
         a.lea ( x86::eax, x86::ptr( DONE.r64(), k ));
         a.ret ();
+    }
+    /* xlook[k]: a handler branched: look for the target block */
+    for (int k = 1; k <= n; k++)
+    {
+        if (!used_xlook[k])
+            continue;
+        a.bind( xlook[k] );
+        a.add ( DONE, k );
+        a.jmp ( Imm( (uint64_t)(uintptr_t) glue_lookup ));
     }
     a.bind( xtop );
     a.mov ( x86::qword_ptr( REGS, (int32_t) L.off_ip ), IP );
