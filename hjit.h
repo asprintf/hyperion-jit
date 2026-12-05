@@ -171,6 +171,9 @@ typedef struct HJIT_STATS
     uint64_t  stale;          /* blocks dropped: opcode changed      */
     uint64_t  evicted;        /* blocks dropped: slot reused         */
     uint64_t  collisions;     /* visits refused by a compiled block  */
+    uint64_t  links;          /* block exits patched to jump to the  */
+                              /* next block directly (chaining)      */
+    uint64_t  unlinks;        /* links undone (target dropped)       */
     uint64_t  flushes;        /* full flushes                        */
     uint64_t  block_runs;     /* block executions                    */
     uint64_t  block_insts;    /* instructions executed in blocks     */
@@ -186,6 +189,8 @@ typedef struct HJIT_CTX
     const void*  oct;         /* opcode table blocks were built for  */
     uint32_t     hot;         /* visits before compiling (< 0xFFFF)  */
     uint64_t     heat_clock;  /* instructions since the last decay   */
+    void*        last_exit;   /* chainable exit the last block left  */
+                              /* through (backend data) or NULL      */
     void*        priv;        /* backend state (asmjit runtime)      */
     HJIT_STATS   stats;
     uint16_t     heat [ HJIT_HEAT_SIZE ];  /* recent visits by hash */
@@ -194,6 +199,11 @@ typedef struct HJIT_CTX
 HJIT_CTX;
 
 HJIT_CTX*  hjit_create ( const HJIT_LAYOUT* layout );
+
+/* Block chaining: if the block that just ran left through a          */
+/* chainable exit (ctx->last_exit) leading to e->ip, patch that exit  */
+/* to jump straight into e's code. Always clears ctx->last_exit.      */
+void       hjit_link   ( HJIT_CTX* ctx, HJIT_ENTRY* e );
 void       hjit_destroy( HJIT_CTX* ctx );
 void       hjit_flush  ( HJIT_CTX* ctx );              /* drop all   */
 void       hjit_drop   ( HJIT_CTX* ctx, HJIT_ENTRY* e );/* drop one  */

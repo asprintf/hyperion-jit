@@ -206,6 +206,8 @@
               cpu, ctx->stats.block_runs, ctx->stats.block_insts,
               ctx->stats.interp_insts, ctx->stats.inlined,
               ctx->stats.inline_slow );
+      logmsg( "HJIT: CPU %02X: %"PRIu64" links, %"PRIu64" unlinks\n",
+              cpu, ctx->stats.links, ctx->stats.unlinks );
       {
           int op;
           for (op = 0; op < 32; op++)
@@ -2279,7 +2281,10 @@ static int ARCH_DEP( hjit_run )( REGS* regs, const INSTR_FUNC* oct,
             }
             else if (e->fn)
             {
-                int k = e->fn( regs, MAX_CPU_LOOPS - n );
+                int k;
+                hjit_link( ctx, e );    /* chain the previous block's */
+                                        /* exit here, if it leads here */
+                k = e->fn( regs, MAX_CPU_LOOPS - n );
                 if (k)
                 {
                     ctx->stats.block_runs++;

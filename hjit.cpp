@@ -37,6 +37,8 @@
 #include <cstring>
 #include <mutex>
 #include <new>
+#include <unordered_map>
+#include <vector>
 
 #include <unistd.h>
 
@@ -44,10 +46,36 @@ using namespace asmjit;
 
 namespace {
 
+/*-------------------------------------------------------------------*/
+/* Block chaining bookkeeping (see the design note at hjit_link).    */
+/*-------------------------------------------------------------------*/
+struct Block;
+
+struct ExitSlot
+{
+    Block*               owner;
+    uint32_t             jmp_off;   /* offset of the patchable 5-byte */
+                                    /* 'jmp rel32' in owner's code    */
+    uint32_t             stub_off;  /* its unlinked target: the stub  */
+    const unsigned char* target;    /* guest (mainstor) address the   */
+                                    /* exit continues at              */
+    Block*               linked;    /* block it jumps to, or nullptr  */
+};
+
+struct Block
+{
+    unsigned char*        code      = nullptr;  /* = the HJIT_BLOCK fn */
+    uint32_t              chain_off = 0;        /* chain entry offset  */
+    int                   nexits    = 0;
+    ExitSlot              exits[ HJIT_MAX_BLOCK_INSTS + 1 ];
+    std::vector<ExitSlot*> incoming;            /* slots linked to us  */
+};
+
 struct Backend
 {
     JitRuntime   rt;
     HJIT_LAYOUT  layout;
+    std::unordered_map<void*, Block*> blocks;   /* by code address     */
 };
 
 class FlagErrorHandler : public ErrorHandler
@@ -503,11 +531,62 @@ extern "C" HJIT_CTX* hjit_create( const HJIT_LAYOUT* layout )
     return ctx;
 }
 
+/*-------------------------------------------------------------------*/
+/* Point a slot's jmp at 'dest' (patching generated code).           */
+/*-------------------------------------------------------------------*/
+static bool patch_jmp( Backend* be, ExitSlot* x, const unsigned char* dest )
+{
+    JitAllocator::Span span;
+    if (be->rt.allocator().query( Out( span ), x->owner->code ) != Error::kOk)
+        return false;
+    int64_t d = (int64_t)( dest - (x->owner->code + x->jmp_off + 5) );
+    if (d != (int64_t)(int32_t) d)
+        return false;           /* too far for rel32: stay unlinked */
+    int32_t rel = (int32_t) d;
+    return be->rt.allocator().write( span, x->jmp_off + 1, &rel, 4 ) == Error::kOk;
+}
+
+/*-------------------------------------------------------------------*/
+/* Free a block's code after undoing every link into and out of it.  */
+/*-------------------------------------------------------------------*/
+static void free_block( HJIT_CTX* ctx, void* fn )
+{
+    Backend* be = backend( ctx );
+    auto it = be->blocks.find( fn );
+    if (it != be->blocks.end())
+    {
+        Block* b = it->second;
+
+        /* Exits of other blocks that jump into b: back to their stubs */
+        for (ExitSlot* x : b->incoming)
+        {
+            patch_jmp( be, x, x->owner->code + x->stub_off );
+            x->linked = nullptr;
+            ctx->stats.unlinks++;
+        }
+        /* b's own links: forget them in their targets' lists */
+        for (int i = 0; i < b->nexits; i++)
+        {
+            ExitSlot* x = &b->exits[i];
+            if (x->linked)
+            {
+                auto& v = x->linked->incoming;
+                for (size_t j = 0; j < v.size(); j++)
+                    if (v[j] == x) { v[j] = v.back(); v.pop_back(); break; }
+            }
+        }
+        be->blocks.erase( it );
+        delete b;
+    }
+    be->rt.release( fn );
+    ctx->last_exit = nullptr;   /* (it might have pointed into b) */
+}
+
 extern "C" void hjit_drop( HJIT_CTX* ctx, HJIT_ENTRY* e )
 {
     if (e->fn)
     {
-        backend( ctx )->rt.release( e->fn );
+        free_block( ctx, (void*) e->fn );
         e->fn = nullptr;
     }
     e->hits  = 0;
@@ -516,15 +595,58 @@ extern "C" void hjit_drop( HJIT_CTX* ctx, HJIT_ENTRY* e )
 
 extern "C" void hjit_flush( HJIT_CTX* ctx )
 {
+    Backend* be = backend( ctx );
+    for (auto& kv : be->blocks)
+        delete kv.second;
+    be->blocks.clear();
     for (uint32_t i = 0; i < HJIT_TABLE_SIZE; i++)
         if (ctx->table[i].fn)
-            backend( ctx )->rt.release( ctx->table[i].fn );
+            be->rt.release( ctx->table[i].fn );
 
     std::memset( ctx->table, 0, sizeof( ctx->table ));
     std::memset( ctx->heat,  0, sizeof( ctx->heat  ));
     ctx->heat_clock = 0;
-    backend( ctx )->rt.reset( ResetPolicy::kHard );
+    ctx->last_exit  = nullptr;
+    be->rt.reset( ResetPolicy::kHard );
     ctx->stats.flushes++;
+}
+
+/*-------------------------------------------------------------------*/
+/* Block chaining. Design (idea as in QEMU's TCG "goto_tb", our own   */
+/* implementation):                                                  */
+/*  - An exit whose continuation is a constant guest address in the  */
+/*    same page (inline branch taken; falling off the block's end)   */
+/*    ends in a 5-byte 'jmp rel32' (its slot). Unlinked, it jumps to */
+/*    a stub that stores the slot in ctx->last_exit and returns.     */
+/*  - hjit_run, about to run the compiled block at regs->ip, calls   */
+/*    hjit_link: if last_exit leads there, the slot's jmp is patched */
+/*    to that block's chain entry. Next time no return to C at all.  */
+/*  - Chain entry: registers are shared (REGS, DONE, BUDGET), so it  */
+/*    only stops when DONE >= BUDGET (returning DONE: the loop still */
+/*    checks interrupts every MAX_CPU_LOOPS) and loads IP.           */
+/*  - Same page only: blocks are keyed by mainstor address, and a    */
+/*    same-page branch target passed the runtime aip/aie checks.     */
+/*  - Each block lists the slots linked to it; dropping a block      */
+/*    resets them to their stubs before its code is freed.           */
+/*  - All per CPU (one ctx per CPU thread): no locking needed.       */
+/*-------------------------------------------------------------------*/
+extern "C" void hjit_link( HJIT_CTX* ctx, HJIT_ENTRY* e )
+{
+    ExitSlot* x = static_cast<ExitSlot*>( ctx->last_exit );
+    ctx->last_exit = nullptr;
+    if (!x || !e->fn || x->linked || x->target != e->ip)
+        return;
+
+    Backend* be = backend( ctx );
+    auto it = be->blocks.find( (void*) e->fn );
+    if (it == be->blocks.end() || it->second == x->owner)
+        return;
+    Block* dst = it->second;
+    if (!patch_jmp( be, x, dst->code + dst->chain_off ))
+        return;
+    x->linked = dst;
+    dst->incoming.push_back( x );
+    ctx->stats.links++;
 }
 
 extern "C" void hjit_destroy( HJIT_CTX* ctx )
@@ -572,7 +694,6 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
     a.mov ( REGS, x86::rdi );
     a.mov ( BUDGET, x86::esi );
     a.xor_( DONE, DONE );
-    a.mov ( IP, Imm( (uint64_t)(uintptr_t) ips[0] ));
 
     /* PER on: return 0 (block dropped, interpreter takes over). In  */
     /* practice never true here: setting PER also invalidates 'aie', */
@@ -584,7 +705,37 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
         a.test( x86::byte_ptr( REGS, (int32_t) L.off_permode ), Imm( L.permode_mask ));
         a.jnz( exits[0] );
     }
+
+    a.mov ( IP, Imm( (uint64_t)(uintptr_t) ips[0] ));
     a.bind( top );
+    Label chain_entry = a.new_label();  /* emitted after the body */
+
+    /* Chainable exits: 'add DONE, done; jmp rel32 stub' */
+    Block* blk = new (std::nothrow) Block();
+    if (!blk)
+    {
+        ctx->stats.failed++;
+        return nullptr;
+    }
+    Label slot_jmp [ HJIT_MAX_BLOCK_INSTS + 1 ];
+    Label slot_stub[ HJIT_MAX_BLOCK_INSTS + 1 ];
+    const uintptr_t page = (uintptr_t) ips[0] & ~(uintptr_t) HJIT_Z_PAGE_BYTEMASK;
+    auto chainable = [&]( const unsigned char* t )
+    {   /* same page and below aie (= page + 4096 - 5) */
+        return (uintptr_t) t >= page && (uintptr_t) t < page + HJIT_Z_PAGE_BYTEMASK + 1 - 5;
+    };
+    auto chain_exit = [&]( int done, const unsigned char* target )
+    {
+        int i = blk->nexits++;
+        blk->exits[i].owner  = blk;
+        blk->exits[i].target = target;
+        blk->exits[i].linked = nullptr;
+        slot_jmp [i] = a.new_label();
+        slot_stub[i] = a.new_label();
+        a.add ( DONE, done );
+        a.bind( slot_jmp[i] );
+        a.long_().jmp( slot_stub[i] );
+    };
 
     /*-------------------------------------------------------------*/
     /* Hot path. Inline instructions fall through to the next one: */
@@ -596,9 +747,11 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
     Label inst[ HJIT_MAX_BLOCK_INSTS + 1 ];
     Label slow[ HJIT_MAX_BLOCK_INSTS ];
     bool  is_inl[ HJIT_MAX_BLOCK_INSTS ];
+    const unsigned char* fall_off = ips[n-1] + ilc[n-1];
     for (int k = 0; k <= n; k++)
-        inst[k] = (k == n) ? exits[n] : a.new_label();
-    /* (inst[0] is 'top' for loops) */
+        inst[k] = (k == n && !chainable( fall_off )) ? exits[n] : a.new_label();
+    /* (inst[0] is 'top' for loops; inst[n]: all n done, regs->ip =  */
+    /* fall_off: a chainable exit if fall_off is in this page)       */
 
     for (int k = 0; k < n; k++)
     {
@@ -655,8 +808,10 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
                     a.mov( IP, Imm( (uint64_t)(uintptr_t) ips[0] ));
                     a.jmp( top );
                 }
+                else if (chainable( target ))
+                    chain_exit( k + 1, target );
                 else
-                    a.jmp( exits[k+1] );
+                    a.jmp( exits[k+1] );    /* (never taken inline) */
                 break;
             }
 
@@ -676,8 +831,27 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
         }
     }
 
+    /* Fell off the end: all n done, regs->ip = fall_off */
+    if (chainable( fall_off ))
+    {
+        a.bind( inst[n] );
+        chain_exit( n, fall_off );
+    }
+
+    /* Chain entry: linked exits of other blocks jump here (see     */
+    /* hjit_link), DONE >= 1 and regs->ip = our start. Do what      */
+    /* hjit_run does before running a block: stop when the budget   */
+    /* is used up (interrupts are checked on time) or ip >= aie.    */
+    a.bind( chain_entry );
+    a.cmp ( DONE, BUDGET );
+    a.jge ( exit_count );
+    a.mov ( IP, Imm( (uint64_t)(uintptr_t) ips[0] ));
+    a.cmp ( x86::qword_ptr( REGS, (int32_t) L.off_aie ), IP );
+    a.jbe ( exit_count );
+    a.jmp ( top );
+
     /*-------------------------------------------------------------*/
-    /* Cold section: exits, then the inline fallbacks              */
+    /* Cold section: exits, chain stubs, then inline fallbacks     */
     /*-------------------------------------------------------------*/
 
     /* exit_k: return DONE + k (exits[n] is also inst[n]) */
@@ -690,6 +864,17 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
     a.bind( exit_count );
     a.mov( x86::eax, DONE );
     a.jmp( epilogue );
+
+    /* Unlinked chain exits: remember the slot, return DONE */
+    for (int i = 0; i < blk->nexits; i++)
+    {
+        a.bind( slot_stub[i] );
+        a.mov( x86::rax, Imm( (uint64_t)(uintptr_t) &blk->exits[i] ));
+        a.mov( x86::rcx, Imm( (uint64_t)(uintptr_t) &ctx->last_exit ));
+        a.mov( x86::qword_ptr( x86::rcx ), x86::rax );
+        a.mov( x86::eax, DONE );
+        a.jmp( epilogue );
+    }
 
     /* Inline fallback: count it, call the real handler, then the    */
     /* same checks as any handler call, and back to the hot path     */
@@ -716,6 +901,7 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
 
     if (eh.failed)
     {
+        delete blk;
         ctx->stats.failed++;
         return nullptr;
     }
@@ -723,9 +909,19 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
     HJIT_BLOCK fn = nullptr;
     if (be->rt.add( &fn, &code ) != Error::kOk)
     {
+        delete blk;
         ctx->stats.failed++;
         return nullptr;
     }
+
+    blk->code      = (unsigned char*)(uintptr_t) fn;
+    blk->chain_off = (uint32_t) code.label_offset_from_base( chain_entry );
+    for (int i = 0; i < blk->nexits; i++)
+    {
+        blk->exits[i].jmp_off  = (uint32_t) code.label_offset_from_base( slot_jmp [i] );
+        blk->exits[i].stub_off = (uint32_t) code.label_offset_from_base( slot_stub[i] );
+    }
+    be->blocks[ (void*)(uintptr_t) fn ] = blk;
 
     ctx->stats.compiled++;
     ctx->stats.compiled_insts += (uint64_t) n;
