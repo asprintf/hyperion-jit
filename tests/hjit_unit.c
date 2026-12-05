@@ -101,9 +101,21 @@ int main( void )
     page[101] = 0x12;
 
     printf( "test 7: transaction started by 2nd... (1st) instruction\n" );
-    memset( &r, 0, sizeof r ); r.ip = page+100; r.aie = page + 4096 - 5; r.start_txn = 1;
-    k = hjit_enter( ctx, &r, 1000, fn );
-    CHECK( k == 1 && r.txf_tnd == 1, "exits after instruction that set txf_tnd" );
+    /* Only TBEGIN (E560) / TBEGINC (E561) can start a transaction, */
+    /* so only they are followed by the check: a block at 200 with a  */
+    /* TBEGIN (6 bytes) and an LR-ish instruction                     */
+    {
+        unsigned char* tips[2] = { page+200, page+206 };
+        unsigned char  tilc[2] = { 6, 2 };
+        HJIT_HANDLER   ths[2]  = { h6, h2 };
+        uint16_t       traw[2];
+        page[200]=0xE5; page[201]=0x60; page[206]=0x18; page[207]=0x12;
+        for (int i = 0; i < 2; i++) memcpy( &traw[i], tips[i], 2 );
+        HJIT_BLOCK tfn = hjit_compile( ctx, 2, tips, traw, ths, tilc, NULL );
+        memset( &r, 0, sizeof r ); r.ip = page+200; r.aie = page + 4096 - 5; r.start_txn = 1;
+        k = tfn ? hjit_enter( ctx, &r, 1000, tfn ) : -1;
+        CHECK( k == 1 && r.txf_tnd == 1, "exits after TBEGIN that set txf_tnd" );
+    }
 
     printf( "test 8: slot/drop/flush\n" );
     HJIT_ENTRY* e = hjit_slot( ctx, page+100 );

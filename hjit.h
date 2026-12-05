@@ -193,7 +193,7 @@ typedef struct HJIT_CTX
     void*        last_exit;   /* chainable exit the last block left  */
                               /* through (backend data) or NULL      */
     int        (*enter)( void* regs, int budget, HJIT_BLOCK fn );
-    void*        glue[3];     /* backend: handler-call helpers       */
+    void*        glue[3];     /* backend: [0] = handler-call checker */
     void*        priv;        /* backend state (asmjit runtime)      */
     HJIT_STATS   stats;
     uint16_t     heat [ HJIT_HEAT_SIZE ];  /* recent visits by hash */
