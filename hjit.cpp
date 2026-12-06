@@ -176,6 +176,12 @@ inline int32_t ctx_off( size_t off ) { return (int32_t) off; }
 /*-------------------------------------------------------------------*/
 void emit_cc( x86::Assembler& a, const HJIT_LAYOUT& L, bool is_signed );
 
+/* Stage 9: set by hjit_compile while it emits an instruction whose   */
+/* condition code is dead (overwritten later in the block before      */
+/* anything can see it; see cc_dead there): the emitters then skip    */
+/* computing and storing it. Per thread: each CPU compiles its own.   */
+thread_local bool cc_skip = false;
+
 /*-------------------------------------------------------------------*/
 /* TLB fast path of maddr_l (dat.h), z/Architecture: rax = virtual   */
 /* address in, mainstor address out; any miss -> 'slow'. aea_ix =    */
@@ -316,13 +322,14 @@ void emit_mem_op( x86::Assembler& a, const HJIT_LAYOUT& L,
         a.test ( x86::edx, x86::edx );
         emit_cc( a, L, true );
         a.bind ( done );
-        cold.push_back( [&a, &L, ovf, done, slow, r1]
+        cold.push_back( [&a, &L, ovf, done, slow, r1, skip = cc_skip]
         {
             a.bind( ovf );
             a.test( x86::byte_ptr( REGS, (int32_t) L.off_progmask ), Imm( L.fo_mask ));
             a.jnz ( slow );
             a.mov ( x86::dword_ptr( REGS, (int32_t)( L.off_gr_l + 8 * r1 )), x86::edx );
-            a.mov ( x86::byte_ptr( REGS, (int32_t) L.off_cc ), 3 );
+            if (!skip)
+                a.mov( x86::byte_ptr( REGS, (int32_t) L.off_cc ), 3 );
             a.jmp ( done );
         });
         break;
@@ -335,8 +342,7 @@ void emit_mem_op( x86::Assembler& a, const HJIT_LAYOUT& L,
         if      (in.op == HJIT_OP_N) a.and_( GRL( r1 ), x86::ecx );
         else if (in.op == HJIT_OP_O) a.or_ ( GRL( r1 ), x86::ecx );
         else                         a.xor_( GRL( r1 ), x86::ecx );
-        a.setnz( x86::cl );
-        a.mov  ( CC, x86::cl );
+        if (!cc_skip) { a.setnz( x86::cl ); a.mov( CC, x86::cl ); }
         break;
     case HJIT_OP_LT:
         a.mov  ( x86::ecx, x86::dword_ptr( EA ));
@@ -371,7 +377,9 @@ void emit_mem_op( x86::Assembler& a, const HJIT_LAYOUT& L,
         emit_cc( a, L, false );
         break;
     case HJIT_OP_TM:
-        if (i2 == 0)
+        if (cc_skip)
+            ;                           /* (the access checks still ran) */
+        else if (i2 == 0)
             a.mov( CC, 0 );             /* (the access checks still ran) */
         else
         {
@@ -556,6 +564,8 @@ void emit_alu( x86::Assembler& a, const HJIT_LAYOUT& L, const HJIT_INLINE& in,
     /* cc = (al << 1) | cl, al/cl from setcc right after the op */
     auto cc_carry_nz = [&]()
     {
+        if (cc_skip)
+            return;
         a.add( x86::al, x86::al );
         a.or_( x86::al, x86::cl );
         a.mov( CC, x86::al );
@@ -585,13 +595,14 @@ void emit_alu( x86::Assembler& a, const HJIT_LAYOUT& L, const HJIT_INLINE& in,
         a.test( T, T );
         emit_cc( a, L, true );
         a.bind( done );
-        cold.push_back( [&a, &L, ovf, done, slow, R1, T]
+        cold.push_back( [&a, &L, ovf, done, slow, R1, T, skip = cc_skip]
         {
             a.bind( ovf );      /* (rare: out of the hot path) */
             a.test( x86::byte_ptr( REGS, (int32_t) L.off_progmask ), Imm( L.fo_mask ));
             a.jnz ( slow );
             a.mov ( R1, T );
-            a.mov ( x86::byte_ptr( REGS, (int32_t) L.off_cc ), 3 );
+            if (!skip)
+                a.mov( x86::byte_ptr( REGS, (int32_t) L.off_cc ), 3 );
             a.jmp ( done );
         });
         break;
@@ -599,9 +610,12 @@ void emit_alu( x86::Assembler& a, const HJIT_LAYOUT& L, const HJIT_INLINE& in,
     case K_ADDL:
     case K_SUBL:
         a.mov( T, R1 );
-        if (u.kind == K_ADDL) { a.add( T, C ); a.setc ( x86::al ); }
-        else                  { a.sub( T, C ); a.setnc( x86::al ); }
-        a.setnz( x86::cl );
+        if (u.kind == K_ADDL) a.add( T, C ); else a.sub( T, C );
+        if (!cc_skip)
+        {
+            if (u.kind == K_ADDL) a.setc( x86::al ); else a.setnc( x86::al );
+            a.setnz( x86::cl );
+        }
         a.mov  ( R1, T );
         cc_carry_nz();
         break;
@@ -612,9 +626,12 @@ void emit_alu( x86::Assembler& a, const HJIT_LAYOUT& L, const HJIT_INLINE& in,
         if (u.kind == K_SBB)
             a.cmc();                       /* borrow in = !(cc & 2)      */
         a.mov  ( T, R1 );                  /* (mov keeps the flags)      */
-        if (u.kind == K_ADC) { a.adc( T, C ); a.setc ( x86::al ); }
-        else                 { a.sbb( T, C ); a.setnc( x86::al ); }
-        a.setnz( x86::cl );
+        if (u.kind == K_ADC) a.adc( T, C ); else a.sbb( T, C );
+        if (!cc_skip)
+        {
+            if (u.kind == K_ADC) a.setc( x86::al ); else a.setnc( x86::al );
+            a.setnz( x86::cl );
+        }
         a.mov  ( R1, T );
         cc_carry_nz();
         break;
@@ -624,11 +641,12 @@ void emit_alu( x86::Assembler& a, const HJIT_LAYOUT& L, const HJIT_INLINE& in,
         if      (u.kind == K_AND) a.and_( R1, C );
         else if (u.kind == K_OR)  a.or_ ( R1, C );
         else                      a.xor_( R1, C );
-        a.setnz( x86::cl );
-        a.mov  ( CC, x86::cl );
+        if (!cc_skip) { a.setnz( x86::cl ); a.mov( CC, x86::cl ); }
         break;
     case K_CMPS:
     case K_CMPL:
+        if (cc_skip)
+            break;                  /* (only the operand fetch stays) */
         a.mov( T, R1 );
         a.cmp( T, C );
         emit_cc( a, L, u.kind == K_CMPS );
@@ -755,8 +773,11 @@ void emit_rxsbg( x86::Assembler& a, const HJIT_LAYOUT& L, const HJIT_INLINE& in 
         if      (opcode == 0x54) a.and_( x86::rax, x86::rcx );
         else if (opcode == 0x56) a.or_ ( x86::rax, x86::rcx );
         else                     a.xor_( x86::rax, x86::rcx );
-        a.setnz( x86::dl );
-        a.mov  ( x86::byte_ptr( REGS, (int32_t) L.off_cc ), x86::dl );
+        if (!cc_skip)
+        {
+            a.setnz( x86::dl );
+            a.mov  ( x86::byte_ptr( REGS, (int32_t) L.off_cc ), x86::dl );
+        }
         if (t_bit == 0)
         {
             a.mov ( x86::rdx, Imm( ~mask ));
@@ -887,6 +908,8 @@ void emit_inline_mem( x86::Assembler& a, const HJIT_LAYOUT& L,
 /*-------------------------------------------------------------------*/
 void emit_cc( x86::Assembler& a, const HJIT_LAYOUT& L, bool is_signed )
 {
+    if (cc_skip)
+        return;
     if (is_signed) { a.setl( x86::al ); a.setg( x86::cl ); }
     else           { a.setb( x86::al ); a.seta( x86::cl ); }
     a.add( x86::cl, x86::cl );
@@ -930,6 +953,8 @@ void emit_inline_reg( x86::Assembler& a, const HJIT_LAYOUT& L,
         break;
     case HJIT_OP_CR:
     case HJIT_OP_CLR:
+        if (cc_skip)
+            break;
         a.mov( x86::eax, GRL( r1 ));
         a.cmp( x86::eax, GRL( r2 ));
         emit_cc( a, L, in.op == HJIT_OP_CR );
@@ -949,18 +974,21 @@ void emit_inline_reg( x86::Assembler& a, const HJIT_LAYOUT& L,
         a.test( x86::edx, x86::edx );
         emit_cc( a, L, true );
         a.bind( done );
-        cold.push_back( [&a, &L, ovf, done, slow, r1]
+        cold.push_back( [&a, &L, ovf, done, slow, r1, skip = cc_skip]
         {
             a.bind( ovf );      /* (rare: out of the hot path) */
             a.test( x86::byte_ptr( REGS, (int32_t) L.off_progmask ), Imm( L.fo_mask ));
             a.jnz( slow );
             a.mov( x86::dword_ptr( REGS, (int32_t)( L.off_gr_l + 8 * r1 )), x86::edx );
-            a.mov( x86::byte_ptr( REGS, (int32_t) L.off_cc ), 3 );
+            if (!skip)
+                a.mov( x86::byte_ptr( REGS, (int32_t) L.off_cc ), 3 );
             a.jmp( done );
         });
         break;
     }
     case HJIT_OP_CHI:
+        if (cc_skip)
+            break;
         a.cmp( GRL( r1 ), Imm( in.imm ));
         emit_cc( a, L, true );
         break;
@@ -1370,6 +1398,87 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
         }
     };
 
+    /*-------------------------------------------------------------*/
+    /* Stage 9: condition-code liveness. cc_dead[k]: instruction k   */
+    /* (inline) sets the cc, and a later register-only instruction   */
+    /* of this block sets it again before anything can see it. Seen  */
+    /* by: handler calls, branches and exits (the end of the block,  */
+    /* a guard before an instruction after a store), cc readers      */
+    /* (BRC, ALCGR...), and storage operands: their TLB miss or      */
+    /* fault calls the handler, whose program interrupt saves the cc */
+    /* in the old PSW. Register-only ops never leave the block; the  */
+    /* ones with a slow path (signed add/subtract overflow, FO mask  */
+    /* on) go to their handler, which sets the cc itself.            */
+    /*-------------------------------------------------------------*/
+    auto is_mem = [&]( int k )
+    {
+        switch (inl[k].op)
+        {
+        case HJIT_OP_L:   case HJIT_OP_ST:  case HJIT_OP_LG:  case HJIT_OP_STG:
+        case HJIT_OP_IC:  case HJIT_OP_STC: case HJIT_OP_LH:  case HJIT_OP_STH:
+        case HJIT_OP_C:   case HJIT_OP_CL:  case HJIT_OP_A:   case HJIT_OP_S:
+        case HJIT_OP_N:   case HJIT_OP_O:   case HJIT_OP_X:
+        case HJIT_OP_LT:  case HJIT_OP_LTG: case HJIT_OP_LGF: case HJIT_OP_LLGF:
+        case HJIT_OP_MVI: case HJIT_OP_CLI: case HJIT_OP_TM:
+        case HJIT_OP_NI:  case HJIT_OP_OI:  case HJIT_OP_XI:
+        case HJIT_OP_STM: case HJIT_OP_LM:  case HJIT_OP_STMG: case HJIT_OP_LMG:
+            return true;
+        default:
+            return alu_info( inl[k].op ).mem;
+        }
+    };
+    auto cc_reads = [&]( int k )
+    {
+        const int op = inl[k].op;
+        return op == HJIT_OP_BRC || op == HJIT_OP_BRCL || op == HJIT_OP_BCR
+            || op == HJIT_OP_ALCGR || op == HJIT_OP_SLBGR;
+    };
+    auto cc_writes = [&]( int k )       /* always, when it completes */
+    {
+        switch (inl[k].op)
+        {
+        case HJIT_OP_LTR: case HJIT_OP_CR:  case HJIT_OP_CLR:
+        case HJIT_OP_AR:  case HJIT_OP_AHI: case HJIT_OP_CHI:
+        case HJIT_OP_C:   case HJIT_OP_CL:  case HJIT_OP_A:   case HJIT_OP_S:
+        case HJIT_OP_N:   case HJIT_OP_O:   case HJIT_OP_X:
+        case HJIT_OP_LT:  case HJIT_OP_LTG: case HJIT_OP_CLI: case HJIT_OP_TM:
+        case HJIT_OP_NI:  case HJIT_OP_OI:  case HJIT_OP_XI:
+        case HJIT_OP_SRAG:
+            return true;
+        case HJIT_OP_RXSBG:             /* RISBG RNSBG ROSBG RXSBG */
+            return inl[k].bytes[5] == 0x55 || inl[k].bytes[5] == 0x54
+                || inl[k].bytes[5] == 0x56 || inl[k].bytes[5] == 0x57;
+        default:
+            switch (alu_info( inl[k].op ).kind)
+            {
+            case K_LTEST: case K_ADDS: case K_SUBS: case K_ADDL: case K_SUBL:
+            case K_ADC:   case K_SBB:  case K_AND:  case K_OR:   case K_XOR:
+            case K_CMPS:  case K_CMPL:
+                return true;
+            default:
+                return false;
+            }
+        }
+    };
+    bool cc_dead[ HJIT_MAX_BLOCK_INSTS ] = {};
+    {
+        bool over = false;      /* cc overwritten unseen after inst k */
+        for (int k = n - 1; k >= 0; k--)
+        {
+            cc_dead[k] = is_inl[k] && over && cc_writes( k );
+            bool before;        /* ... after inst k - 1 */
+            if (!is_inl[k] || HJIT_OP_IS_BRANCH( inl[k].op ) || cc_reads( k ) || is_mem( k ))
+                before = false;
+            else if (cc_writes( k ))
+                before = true;
+            else
+                before = over;
+            if (k > 0 && may_store( k - 1 ))
+                before = false; /* (guard at k: may exit before it) */
+            over = before;
+        }
+    }
+
     Block* blk = new (std::nothrow) Block();
     if (!blk)
     {
@@ -1484,6 +1593,7 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
     /* Hot path                                                    */
     /*-------------------------------------------------------------*/
     uint64_t ninlined = 0;
+    uint64_t ncc_dead = 0;
     bool     ends_taken = false;    /* last inst always branches away */
     bool     jz_to_end  = false;    /* BRCT not taken at the end      */
     /* Taken relative branch k to a target outside this page:        */
@@ -1672,6 +1782,9 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
 
         ninlined++;
         const HJIT_INLINE& in = inl[k];
+        cc_skip = cc_dead[k];
+        if (cc_dead[k])
+            ncc_dead++;
         switch (in.op)
         {
         case HJIT_OP_L:   case HJIT_OP_ST:  case HJIT_OP_LG:  case HJIT_OP_STG:
@@ -1933,6 +2046,7 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
         }
 
         }
+        cc_skip = false;
         /* falls through to inst[k+1] */
     }
 
@@ -2038,6 +2152,7 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
     ctx->stats.compiled++;
     ctx->stats.compiled_insts += (uint64_t) n;
     ctx->stats.inlined        += ninlined;
+    ctx->stats.cc_dead        += ncc_dead;
     perfmap_add( fnp, code.code_size(), ips[0], n );
     return static_cast<HJIT_BLOCK>( fnp );
 }

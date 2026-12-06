@@ -269,6 +269,8 @@ typedef struct HJIT_STATS
     uint64_t  block_runs;     /* block executions                    */
     uint64_t  block_insts;    /* instructions executed in blocks     */
     uint64_t  interp_insts;   /* instructions interpreted by hjit_run*/
+    uint64_t  cc_dead;        /* compiled insts whose cc is not set  */
+                              /* (overwritten unseen: stage 9)       */
     uint64_t  inlined;        /* instructions compiled inline        */
     uint64_t  inline_slow;    /* inline code fell back to handler    */
     uint64_t  inline_slow_op[ HJIT_MAX_OPS ];  /* ... by HJIT_OP_xxx */

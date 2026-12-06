@@ -221,6 +221,8 @@
               ctx->stats.lookup_hits, ctx->stats.lookup_misses );
       logmsg( "HJIT: CPU %02X: far branches %"PRIu64" in code, %"PRIu64" to instfetch\n",
               cpu, ctx->stats.far_branches, ctx->stats.far_slow );
+      logmsg( "HJIT: CPU %02X: %"PRIu64" compiled insts with a dead cc (not computed)\n",
+              cpu, ctx->stats.cc_dead );
       {
           int op;
           for (op = 0; op < HJIT_OP_COUNT; op++)
