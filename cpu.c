@@ -140,6 +140,9 @@
           layout.off_bear        = offsetof( REGS, bear );
           layout.off_progmask    = offsetof( REGS, psw.progmask );
           layout.fo_mask         = BIT( PSW_FOBIT );
+          layout.off_psw_ia      = offsetof( REGS, psw.IA_G );
+          static_assert( sizeof( ((REGS*)0)->psw.IA_G ) == 8, "IA" );
+          static_assert( INVALID_AIE == NULL, "aie" );
 
           /* Bit-fields: set one in a zeroed REGS, see which byte    */
           /* and bit changed                                         */
@@ -161,6 +164,7 @@
               HJIT_FIND_BIT( permode,     off_permode,  permode_mask  );
               HJIT_FIND_BIT( execflag,    off_execflag, execflag_mask );
               HJIT_FIND_BIT( psw.amode64, off_amode64,  amode64_mask  );
+              HJIT_FIND_BIT( breakortrace, off_brktrace, brktrace_mask );
               free( t );
           }
           #undef HJIT_FIND_BIT
@@ -210,6 +214,8 @@
               "lookups %"PRIu64" hit, %"PRIu64" missed\n",
               cpu, ctx->stats.links, ctx->stats.unlinks,
               ctx->stats.lookup_hits, ctx->stats.lookup_misses );
+      logmsg( "HJIT: CPU %02X: far branches %"PRIu64" in code, %"PRIu64" to instfetch\n",
+              cpu, ctx->stats.far_branches, ctx->stats.far_slow );
       {
           int op;
           for (op = 0; op < 64; op++)
@@ -2184,10 +2190,11 @@ static inline void ARCH_DEP( hjit_decode_inline )( const BYTE* ip,
         if ((ip[1] & 0x0F) == 0x4)
         {
             in->op   = HJIT_OP_BRCL;
-            in->disp = (int32_t)( 2 * (S64)(S32) fetch_fw( ip + 2 ));
-            /* (only in-page offsets are inlined; others call) */
-            if (in->disp <= -4096 || in->disp >= 4096)
-                in->disp = 4096;
+            /* Byte offset; 4096 (never in-page): too far for int32 */
+            {
+                S64 d = 2 * (S64)(S32) fetch_fw( ip + 2 );
+                in->disp = (d < -0x40000000 || d > 0x40000000) ? 4096 : (int32_t) d;
+            }
         }
         return;
 

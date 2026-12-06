@@ -99,6 +99,9 @@ typedef struct HJIT_LAYOUT
     size_t  off_bear;       /* bear (U64)                            */
     size_t  off_progmask;   /* psw.progmask (BYTE)                   */
     uint8_t fo_mask;        /* BIT( PSW_FOBIT ): fixed-pt overflow   */
+    size_t  off_psw_ia;     /* psw.ia.D (U64)                        */
+    size_t  off_brktrace;   /* byte holding 'breakortrace' ...       */
+    uint8_t brktrace_mask;  /* ... and its mask                      */
 }
 HJIT_LAYOUT;
 
@@ -210,6 +213,8 @@ typedef struct HJIT_STATS
                               /* next block directly (chaining)      */
     uint64_t  lookup_hits;    /* branch in generated code found its  */
     uint64_t  lookup_misses;  /* target block (or not: back to C)    */
+    uint64_t  far_branches;   /* relative branches to another page   */
+    uint64_t  far_slow;       /* ... left to instfetch (TLB miss...) */
     uint64_t  unlinks;        /* links undone (target dropped)       */
     uint64_t  flushes;        /* full flushes                        */
     uint64_t  block_runs;     /* block executions                    */

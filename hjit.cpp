@@ -177,6 +177,73 @@ inline int32_t ctx_off( size_t off ) { return (int32_t) off; }
 void emit_cc( x86::Assembler& a, const HJIT_LAYOUT& L, bool is_signed );
 
 /*-------------------------------------------------------------------*/
+/* TLB fast path of maddr_l (dat.h), z/Architecture: rax = virtual   */
+/* address in, mainstor address out; any miss -> 'slow'. aea_ix =    */
+/* 5 + arn (b2 for operands, USE_INST_SPACE (-1) for instructions).  */
+/* Clobbers rcx, rdx, rsi, rdi.                                      */
+/*-------------------------------------------------------------------*/
+void emit_tlb( x86::Assembler& a, const HJIT_LAYOUT& L, int aea_ix,
+               bool is_store, Label slow )
+{
+    const x86::Gp EA   = x86::rax;
+    const x86::Gp CRN  = x86::rcx;
+    const x86::Gp IX   = x86::rdx;
+    const uint8_t acc  = is_store ? HJIT_ACC_WRITE : HJIT_ACC_READ;
+    Label asd_ok = a.new_label();
+    Label key_ok = a.new_label();
+    auto R = [&]( size_t off ) { return (int32_t) off; };
+
+    /* aea_crn = aea_ar_struct[ aea_ix ] (= AEA_AR( arn ): 5 + arn) */
+    a.movsxd( CRN, x86::dword_ptr( REGS, R( L.off_aea_ar + 4 * aea_ix )));
+    a.test( CRN, CRN );
+    a.jz( slow );
+
+    /* tlbix */
+    a.mov( IX, EA );
+    a.shr( IX, HJIT_Z_TLB_SHIFT );
+    a.and_( x86::edx, HJIT_Z_TLB_MASK );
+
+    /* Same address space, or a common segment */
+    a.mov( x86::rsi, x86::qword_ptr( REGS, CRN, 3, R( L.off_cr + 8 )));
+    a.cmp( x86::rsi, x86::qword_ptr( REGS, IX, 3, R( L.off_tlb_asd )));
+    a.je( asd_ok );
+    a.movzx( x86::esi, x86::byte_ptr( REGS, CRN, 0, R( L.off_aea_common + 1 )));
+    a.test( x86::byte_ptr( REGS, IX, 0, R( L.off_tlb_common )), x86::sil );
+    a.jz( slow );
+    a.bind( asd_ok );
+
+    /* Storage key */
+    a.movzx( x86::esi, x86::byte_ptr( REGS, R( L.off_pkey )));
+    a.test( x86::esi, x86::esi );
+    a.jz( key_ok );
+    a.cmp( x86::byte_ptr( REGS, IX, 0, R( L.off_tlb_skey )), x86::sil );
+    a.je( key_ok );
+    if (!is_store)
+    {
+        a.cmp( x86::byte_ptr( REGS, IX, 0, R( L.off_tlb_fetchok )), 0 );
+        a.jne( key_ok );
+    }
+    a.jmp( slow );
+    a.bind( key_ok );
+
+    /* Page address and TLB id match */
+    a.mov( x86::rsi, Imm( (uint64_t) HJIT_Z_TLBID_PAGEMASK ));
+    a.and_( x86::rsi, EA );
+    a.mov( x86::edi, x86::dword_ptr( REGS, R( L.off_tlbid )));
+    a.or_( x86::rsi, x86::rdi );
+    a.cmp( x86::rsi, x86::qword_ptr( REGS, IX, 3, R( L.off_tlb_vaddr )));
+    a.jne( slow );
+
+    /* Same kind of access as before */
+    a.test( x86::byte_ptr( REGS, IX, 0, R( L.off_tlb_acc )), Imm( acc ));
+    a.jz( slow );
+
+    /* Host address */
+    a.xor_( EA, x86::qword_ptr( REGS, IX, 3, R( L.off_tlb_main )));
+
+}
+
+/*-------------------------------------------------------------------*/
 /* Stage 5: the access of the other storage-operand instructions.   */
 /* rax = host address of the operand (TLB hit, no page crossing).    */
 /* Mirrors the handlers (general1/2.c, esame.c):                     */
@@ -378,8 +445,6 @@ void emit_inline_mem( x86::Assembler& a, const HJIT_LAYOUT& L,
                       const HJIT_INLINE& in, Label slow, ColdList& cold )
 {
     const x86::Gp EA   = x86::rax;
-    const x86::Gp CRN  = x86::rcx;
-    const x86::Gp IX   = x86::rdx;
 
     /* Operand length and kind of access (as the handler's MADDR) */
     int  len      = 4;
@@ -401,10 +466,7 @@ void emit_inline_mem( x86::Assembler& a, const HJIT_LAYOUT& L,
     case HJIT_OP_LMG:                   len = 8 * (((in.imm - in.r1) & 15) + 1); break;
     default: break;
     }
-    const uint8_t acc      = is_store ? HJIT_ACC_WRITE : HJIT_ACC_READ;
 
-    Label asd_ok = a.new_label();
-    Label key_ok = a.new_label();
 
     auto R = [&]( size_t off ) { return (int32_t) off; };
 
@@ -425,53 +487,7 @@ void emit_inline_mem( x86::Assembler& a, const HJIT_LAYOUT& L,
         a.ja( slow );
     }
 
-    /* aea_crn = AEA_AR( b2 ) (b2 < USE_ARMODE always) */
-    a.movsxd( CRN, x86::dword_ptr( REGS, R( L.off_aea_ar + 4 * (5 + in.b2) )));
-    a.test( CRN, CRN );
-    a.jz( slow );
-
-    /* tlbix */
-    a.mov( IX, EA );
-    a.shr( IX, HJIT_Z_TLB_SHIFT );
-    a.and_( x86::edx, HJIT_Z_TLB_MASK );
-
-    /* Same address space, or a common segment */
-    a.mov( x86::rsi, x86::qword_ptr( REGS, CRN, 3, R( L.off_cr + 8 )));
-    a.cmp( x86::rsi, x86::qword_ptr( REGS, IX, 3, R( L.off_tlb_asd )));
-    a.je( asd_ok );
-    a.movzx( x86::esi, x86::byte_ptr( REGS, CRN, 0, R( L.off_aea_common + 1 )));
-    a.test( x86::byte_ptr( REGS, IX, 0, R( L.off_tlb_common )), x86::sil );
-    a.jz( slow );
-    a.bind( asd_ok );
-
-    /* Storage key */
-    a.movzx( x86::esi, x86::byte_ptr( REGS, R( L.off_pkey )));
-    a.test( x86::esi, x86::esi );
-    a.jz( key_ok );
-    a.cmp( x86::byte_ptr( REGS, IX, 0, R( L.off_tlb_skey )), x86::sil );
-    a.je( key_ok );
-    if (!is_store)
-    {
-        a.cmp( x86::byte_ptr( REGS, IX, 0, R( L.off_tlb_fetchok )), 0 );
-        a.jne( key_ok );
-    }
-    a.jmp( slow );
-    a.bind( key_ok );
-
-    /* Page address and TLB id match */
-    a.mov( x86::rsi, Imm( (uint64_t) HJIT_Z_TLBID_PAGEMASK ));
-    a.and_( x86::rsi, EA );
-    a.mov( x86::edi, x86::dword_ptr( REGS, R( L.off_tlbid )));
-    a.or_( x86::rsi, x86::rdi );
-    a.cmp( x86::rsi, x86::qword_ptr( REGS, IX, 3, R( L.off_tlb_vaddr )));
-    a.jne( slow );
-
-    /* Same kind of access as before */
-    a.test( x86::byte_ptr( REGS, IX, 0, R( L.off_tlb_acc )), Imm( acc ));
-    a.jz( slow );
-
-    /* Host address */
-    a.xor_( EA, x86::qword_ptr( REGS, IX, 3, R( L.off_tlb_main )));
+    emit_tlb( a, L, 5 + in.b2, is_store, slow );
 
     /* The access itself (guest storage is big-endian) */
     switch (in.op)
@@ -1095,6 +1111,61 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
     uint64_t ninlined = 0;
     bool     ends_taken = false;    /* last inst always branches away */
     bool     jz_to_end  = false;    /* BRCT not taken at the end      */
+    /* Taken relative branch k to a target outside this page:        */
+    /*   r12 = target = (aiv + (ip - aip) + disp) & amask  (old page) */
+    /*   BEAR = branch address, psw.ilc = its length                  */
+    /*   TLB hit for an instruction fetch (maddr_l, USE_INST_SPACE)   */
+    /*   and no trace/PER: ip, aip, aie = aip + 4096 - 5, aiv as      */
+    /*   instfetch sets them; then the block lookup.                  */
+    /*   Else (also below 4K: instfetch uses 2K pages there):         */
+    /*   psw.IA = target, aie = INVALID_AIE, as the handler, and back */
+    /*   to the interpreter, whose instfetch does the rest.           */
+    auto emit_far_taken = [&]( int k, int32_t disp )
+    {
+        Label noinst = a.new_label();
+        const int32_t po = (int32_t)( (uintptr_t) ips[k] - page );
+        auto Q = [&]( size_t o ) { return x86::qword_ptr( REGS, (int32_t) o ); };
+        a.mov ( NEXT, Q( L.off_aiv ));
+        a.add ( NEXT, po + disp );
+        a.and_( NEXT, Q( L.off_amask ));
+        a.mov ( x86::rax, Q( L.off_aiv ));
+        if (po)
+            a.add( x86::rax, po );
+        a.and_( x86::rax, Q( L.off_amask ));
+        a.mov ( Q( L.off_bear ), x86::rax );
+        a.mov ( x86::byte_ptr( REGS, (int32_t) L.off_ilc ), ilc[k] );
+        if (L.brktrace_mask)
+        {
+            a.test( x86::byte_ptr( REGS, (int32_t) L.off_brktrace ), Imm( L.brktrace_mask ));
+            a.jnz ( noinst );
+        }
+        else
+            a.jmp ( noinst );
+        a.test( x86::byte_ptr( REGS, (int32_t) L.off_permode ), Imm( L.permode_mask ));
+        a.jnz ( noinst );
+        a.cmp ( NEXT, 0x1000 );
+        a.jb  ( noinst );
+        a.mov ( x86::rax, NEXT );
+        emit_tlb( a, L, 5 - 1, false, noinst );
+        a.mov ( Q( L.off_ip ), x86::rax );
+        a.and_( x86::rax, Imm( -4096 ));
+        a.mov ( Q( L.off_aip ), x86::rax );
+        a.add ( x86::rax, 4096 - 5 );
+        a.mov ( Q( L.off_aie ), x86::rax );
+        a.mov ( x86::rax, NEXT );
+        a.and_( x86::rax, Imm( -4096 ));
+        a.mov ( Q( L.off_aiv ), x86::rax );
+        a.inc ( x86::qword_ptr( CTX, CTXOFF( stats.far_branches )));
+        a.add ( DONE, k + 1 );
+        a.jmp ( Imm( (uint64_t)(uintptr_t) glue_lookup ));
+        a.bind( noinst );
+        a.mov ( Q( L.off_psw_ia ), NEXT );
+        a.mov ( Q( L.off_aie ), 0 );
+        a.inc ( x86::qword_ptr( CTX, CTXOFF( stats.far_slow ))) ;
+        a.lea ( x86::eax, x86::ptr( DONE.r64(), k + 1 ));
+        a.ret ();
+    };
+
     for (int k = 0; k < n; k++)
     {
         a.bind( inst[k] );
@@ -1200,12 +1271,16 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
             /* Mirrors SuccessfulRelativeBranch: a target in this page */
             /* (below aie) is taken directly; with aip == this page,  */
             /* !execflag and PER off (see enter) all of its checks    */
-            /* hold. Other targets: taken -> the handler.             */
+            /* hold. Other targets ('far'): the next page is set up   */
+            /* as instfetch would on a TLB hit, else psw.IA = target  */
+            /* and aie = INVALID_AIE as the handler does (see         */
+            /* emit_far_taken). Without the lookup glue: the handler. */
             const unsigned char* target = ips[k] + in.disp;
             const bool fast = inpage( target );
+            const bool far  = !fast && glue_lookup && in.disp != 4096;
             auto GRL = x86::dword_ptr( REGS, (int32_t)( L.off_gr_l + 8 * in.r1 ));
             auto GRG = x86::qword_ptr( REGS, (int32_t)( L.off_gr   + 8 * in.r1 ));
-            Label taken = fast ? a.new_label() : SLOW( k );
+            Label taken = (fast || far) ? a.new_label() : SLOW( k );
             bool  never = false, always = false;
 
             if (in.op == HJIT_OP_BRCT || in.op == HJIT_OP_BRCTG)
@@ -1215,7 +1290,7 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
                 const x86::Gp c = (in.op == HJIT_OP_BRCT) ? x86::ecx : x86::rcx;
                 if (in.op == HJIT_OP_BRCT) a.mov( c, GRL ); else a.mov( c, GRG );
                 a.sub( c, 1 );
-                if (fast)
+                if (fast || far)
                 {
                     if (in.op == HJIT_OP_BRCT) a.mov( GRL, c ); else a.mov( GRG, c );
                     a.jz( inst[k+1] );
@@ -1258,21 +1333,26 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
                     a.jc   ( taken );
                     break;
                 }
-                if (always && !fast)
+                if (always && !fast && !far)
                 {
                     a.jmp( SLOW( k ));
                     never = true;   /* (nothing more inline) */
                 }
             }
 
-            if (always && fast)
+            if (always && (fast || far))
                 ends_taken = (k == n - 1);  /* (nothing falls off) */
-            if (fast && !never)
+            if ((fast || far) && !never)
             {
                 /* Taken path, kept inline when unconditional, else   */
                 /* in the cold section                                */
-                auto emit_taken = [&, k, target]()
+                auto emit_taken = [&, k, target, far]()
                 {
+                    if (far)
+                    {
+                        emit_far_taken( k, in.disp );
+                        return;
+                    }
                     /* BEAR = (aiv + (ip - aip)) & amask */
                     a.mov( x86::rax, x86::qword_ptr( REGS, (int32_t) L.off_aiv ));
                     int32_t po = (int32_t)( (uintptr_t) ips[k] - page );
