@@ -71,6 +71,7 @@ typedef struct HJIT_LAYOUT
     int     inline_ok;
     size_t  off_gr;         /* gr[0] (8-byte DW, .D = GR_G)          */
     size_t  off_gr_l;       /* GR_L(0): low fullword of gr[0]        */
+    size_t  off_gr_h;       /* GR_H(0): high fullword of gr[0]       */
     size_t  off_permode;    /* byte holding the 'permode' bit ...    */
     uint8_t permode_mask;   /* ... and its mask                      */
     size_t  off_amask;      /* psw.amask.D (U64)                     */
@@ -172,8 +173,37 @@ enum
     HJIT_OP_LM,             /* 98    LM   r1,r3,d2(b2)               */
     HJIT_OP_STMG,           /* EB.24 STMG r1,r3,d2(b2)   8 per reg   */
     HJIT_OP_LMG,            /* EB.04 LMG  r1,r3,d2(b2)               */
+
+    /* Stage 7: 64-bit / RXY arithmetic, shifts, RISBG family. The   */
+    /* B9/E3/EB/EC ones are only decoded if the opcode table holds   */
+    /* their own handler (a disabled facility: not inlined).         */
+    /* RR (r2 in x2)                                                 */
+    HJIT_OP_SR,  HJIT_OP_NR,  HJIT_OP_OR,  HJIT_OP_XR,
+    HJIT_OP_ALR, HJIT_OP_SLR,
+    /* RRE B9xx (r2 in x2)                                           */
+    HJIT_OP_LGR,  HJIT_OP_LTGR, HJIT_OP_LGFR, HJIT_OP_LLGFR,
+    HJIT_OP_AGR,  HJIT_OP_SGR,  HJIT_OP_ALGR, HJIT_OP_SLGR,
+    HJIT_OP_MSGR, HJIT_OP_NGR,  HJIT_OP_OGR,  HJIT_OP_XGR,
+    HJIT_OP_CGR,  HJIT_OP_CLGR, HJIT_OP_ALCGR, HJIT_OP_SLBGR,
+    HJIT_OP_AGFR,
+    /* RSY EBxx shifts: r3 in imm, b2, disp                          */
+    HJIT_OP_SRLG, HJIT_OP_SLLG, HJIT_OP_SRAG,
+    /* RXY E3xx, 4-byte operand into GR_L                            */
+    HJIT_OP_AY,  HJIT_OP_SY,  HJIT_OP_ALY, HJIT_OP_SLY,
+    HJIT_OP_LY,  HJIT_OP_STY, HJIT_OP_CY,  HJIT_OP_CLY,
+    HJIT_OP_NY,  HJIT_OP_OY,  HJIT_OP_XY,
+    /* RXY E3xx, 8-byte operand into GR_G                            */
+    HJIT_OP_AG,  HJIT_OP_SG,  HJIT_OP_ALG, HJIT_OP_SLG,
+    HJIT_OP_CG,  HJIT_OP_CLG, HJIT_OP_NG,  HJIT_OP_OG,  HJIT_OP_XG,
+    /* RXY E3xx, 4-byte operand extended into GR_G                   */
+    HJIT_OP_AGF, HJIT_OP_SGF, HJIT_OP_ALGF, HJIT_OP_SLGF,
+    /* RXY E3xx, high word                                           */
+    HJIT_OP_STFH, HJIT_OP_LFH,
+    /* RIE-f EC51/54/55/56/57/59/5D: all operands from 'bytes'       */
+    HJIT_OP_RXSBG,
     HJIT_OP_COUNT
 };
+#define HJIT_MAX_OPS  128       /* stats.inline_slow_op size        */
 #define HJIT_OP_IS_BRANCH( op )  ((op) >= HJIT_OP_BRC && (op) <= HJIT_OP_BRCL)
 
 typedef struct HJIT_INLINE
@@ -222,7 +252,7 @@ typedef struct HJIT_STATS
     uint64_t  interp_insts;   /* instructions interpreted by hjit_run*/
     uint64_t  inlined;        /* instructions compiled inline        */
     uint64_t  inline_slow;    /* inline code fell back to handler    */
-    uint64_t  inline_slow_op[ 64 ];   /* ... by HJIT_OP_xxx          */
+    uint64_t  inline_slow_op[ HJIT_MAX_OPS ];  /* ... by HJIT_OP_xxx */
 }
 HJIT_STATS;
 

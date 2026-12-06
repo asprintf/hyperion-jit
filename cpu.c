@@ -119,6 +119,7 @@
 
           layout.off_gr          = offsetof( REGS, gr[0] );
           layout.off_gr_l        = offsetof( REGS, GR_L( 0 ));
+          layout.off_gr_h        = offsetof( REGS, GR_H( 0 ));
           layout.off_amask       = offsetof( REGS, psw.amask.D );
           layout.off_pkey        = offsetof( REGS, psw.pkey );
           layout.off_ilc         = offsetof( REGS, psw.ilc );
@@ -218,7 +219,7 @@
               cpu, ctx->stats.far_branches, ctx->stats.far_slow );
       {
           int op;
-          for (op = 0; op < 64; op++)
+          for (op = 0; op < HJIT_OP_COUNT; op++)
               if (ctx->stats.inline_slow_op[ op ])
                   logmsg( "HJIT: CPU %02X: inline op %d: %"PRIu64" fallbacks\n",
                           cpu, op, ctx->stats.inline_slow_op[ op ]);
@@ -2138,10 +2139,12 @@ static inline INSTR_FUNC ARCH_DEP( hjit_handler )( REGS* regs,
 }
 
 static inline void ARCH_DEP( hjit_decode_inline )( const BYTE* ip,
+                                                   INSTR_FUNC f,
                                                    HJIT_INLINE* in )
 {
     memset( in, 0, sizeof( *in ));
     memcpy( in->bytes, ip, ILC( ip[0] ));   /* (all archs: the guards) */
+    UNREFERENCED( f );                      /* (z/Arch only)           */
 #if ARCH_IDX == ARCH_900_IDX
     /* The backend hard-codes these; make sure they still hold */
     static_assert( TLB_PAGESHIFT      == HJIT_Z_TLB_SHIFT,      "TLB" );
@@ -2155,7 +2158,7 @@ static inline void ARCH_DEP( hjit_decode_inline )( const BYTE* ip,
     static_assert( sizeof( ((REGS*)0)->tlbID ) == 4, "tlbID" );
     static_assert( sizeof( ((REGS*)0)->psw.cc ) == 1, "cc" );
     static_assert( sizeof( ((REGS*)0)->bear ) == 8, "bear" );
-    static_assert( HJIT_OP_COUNT <= 64, "stats.inline_slow_op" );
+    static_assert( HJIT_OP_COUNT <= HJIT_MAX_OPS, "stats.inline_slow_op" );
 
     in->r1 = ip[1] >> 4;
     in->x2 = ip[1] & 0x0F;          /* (r2 for RR ops) */
@@ -2168,6 +2171,54 @@ static inline void ARCH_DEP( hjit_decode_inline )( const BYTE* ip,
     case 0x19:  in->op = HJIT_OP_CR;   return;
     case 0x15:  in->op = HJIT_OP_CLR;  return;
     case 0x1A:  in->op = HJIT_OP_AR;   return;
+    case 0x1B:  in->op = HJIT_OP_SR;   return;
+    case 0x14:  in->op = HJIT_OP_NR;   return;
+    case 0x16:  in->op = HJIT_OP_OR;   return;
+    case 0x17:  in->op = HJIT_OP_XR;   return;
+    case 0x1E:  in->op = HJIT_OP_ALR;  return;
+    case 0x1F:  in->op = HJIT_OP_SLR;  return;
+
+    /* RRE: B9 op .. r1r2 (stage 7: only with their own handler) */
+    case 0xB9:
+        #define HJIT_B9( o, fn, OP )  case o: if (f == ARCH_DEP( fn )) in->op = OP; break;
+        switch (ip[1])
+        {
+        HJIT_B9( 0x04, load_long_register,                    HJIT_OP_LGR   )
+        HJIT_B9( 0x02, load_and_test_long_register,           HJIT_OP_LTGR  )
+        HJIT_B9( 0x14, load_long_fullword_register,           HJIT_OP_LGFR  )
+        HJIT_B9( 0x16, load_logical_long_fullword_register,   HJIT_OP_LLGFR )
+        HJIT_B9( 0x08, add_long_register,                     HJIT_OP_AGR   )
+        HJIT_B9( 0x09, subtract_long_register,                HJIT_OP_SGR   )
+        HJIT_B9( 0x0A, add_logical_long_register,             HJIT_OP_ALGR  )
+        HJIT_B9( 0x0B, subtract_logical_long_register,        HJIT_OP_SLGR  )
+        HJIT_B9( 0x0C, multiply_single_long_register,         HJIT_OP_MSGR  )
+        HJIT_B9( 0x80, and_long_register,                     HJIT_OP_NGR   )
+        HJIT_B9( 0x81, or_long_register,                      HJIT_OP_OGR   )
+        HJIT_B9( 0x82, exclusive_or_long_register,            HJIT_OP_XGR   )
+        HJIT_B9( 0x20, compare_long_register,                 HJIT_OP_CGR   )
+        HJIT_B9( 0x21, compare_logical_long_register,         HJIT_OP_CLGR  )
+        HJIT_B9( 0x88, add_logical_carry_long_register,       HJIT_OP_ALCGR )
+        HJIT_B9( 0x89, subtract_logical_borrow_long_register, HJIT_OP_SLBGR )
+        HJIT_B9( 0x18, add_long_fullword_register,            HJIT_OP_AGFR  )
+        }
+        #undef HJIT_B9
+        in->r1 = ip[3] >> 4;
+        in->x2 = ip[3] & 0x0F;
+        return;
+
+    /* RIE-f: EC r1r2 i3 i4 i5 op; the backend reads 'bytes' */
+    case 0xEC:
+        switch (ip[5])
+        {
+        case 0x55: if (f == ARCH_DEP( rotate_then_insert_selected_bits_long_reg       )) in->op = HJIT_OP_RXSBG; break;
+        case 0x59: if (f == ARCH_DEP( rotate_then_insert_selected_bits_long_reg_n     )) in->op = HJIT_OP_RXSBG; break;
+        case 0x5D: if (f == ARCH_DEP( rotate_then_insert_selected_bits_high_long_reg  )) in->op = HJIT_OP_RXSBG; break;
+        case 0x51: if (f == ARCH_DEP( rotate_then_insert_selected_bits_low_long_reg   )) in->op = HJIT_OP_RXSBG; break;
+        case 0x54: if (f == ARCH_DEP( rotate_then_and_selected_bits_long_reg          )) in->op = HJIT_OP_RXSBG; break;
+        case 0x56: if (f == ARCH_DEP( rotate_then_or_selected_bits_long_reg           )) in->op = HJIT_OP_RXSBG; break;
+        case 0x57: if (f == ARCH_DEP( rotate_then_exclusive_or_selected_bits_long_reg )) in->op = HJIT_OP_RXSBG; break;
+        }
+        return;
 
     /* RI: A7 r1 op i2 */
     case 0xA7:
@@ -2222,6 +2273,9 @@ static inline void ARCH_DEP( hjit_decode_inline )( const BYTE* ip,
         {
             if      (ip[5] == 0x24) in->op = HJIT_OP_STMG;
             else if (ip[5] == 0x04) in->op = HJIT_OP_LMG;
+            else if (ip[5] == 0x0C && f == ARCH_DEP( shift_right_single_logical_long )) in->op = HJIT_OP_SRLG;
+            else if (ip[5] == 0x0D && f == ARCH_DEP( shift_left_single_logical_long  )) in->op = HJIT_OP_SLLG;
+            else if (ip[5] == 0x0A && f == ARCH_DEP( shift_right_single_long         )) in->op = HJIT_OP_SRAG;
             else return;
         }
         else
@@ -2262,6 +2316,34 @@ static inline void ARCH_DEP( hjit_decode_inline )( const BYTE* ip,
         case 0x02: in->op = HJIT_OP_LTG;  break;
         case 0x14: in->op = HJIT_OP_LGF;  break;
         case 0x16: in->op = HJIT_OP_LLGF; break;
+        #define HJIT_E3( o, fn, OP )  case o: if (f != ARCH_DEP( fn )) return; in->op = OP; break;
+        HJIT_E3( 0x5A, add_y,                          HJIT_OP_AY   )
+        HJIT_E3( 0x5B, subtract_y,                     HJIT_OP_SY   )
+        HJIT_E3( 0x5E, add_logical_y,                  HJIT_OP_ALY  )
+        HJIT_E3( 0x5F, subtract_logical_y,             HJIT_OP_SLY  )
+        HJIT_E3( 0x58, load_y,                         HJIT_OP_LY   )
+        HJIT_E3( 0x50, store_y,                        HJIT_OP_STY  )
+        HJIT_E3( 0x59, compare_y,                      HJIT_OP_CY   )
+        HJIT_E3( 0x55, compare_logical_y,              HJIT_OP_CLY  )
+        HJIT_E3( 0x54, and_y,                          HJIT_OP_NY   )
+        HJIT_E3( 0x56, or_y,                           HJIT_OP_OY   )
+        HJIT_E3( 0x57, exclusive_or_y,                 HJIT_OP_XY   )
+        HJIT_E3( 0x08, add_long,                       HJIT_OP_AG   )
+        HJIT_E3( 0x09, subtract_long,                  HJIT_OP_SG   )
+        HJIT_E3( 0x0A, add_logical_long,               HJIT_OP_ALG  )
+        HJIT_E3( 0x0B, subtract_logical_long,          HJIT_OP_SLG  )
+        HJIT_E3( 0x20, compare_long,                   HJIT_OP_CG   )
+        HJIT_E3( 0x21, compare_logical_long,           HJIT_OP_CLG  )
+        HJIT_E3( 0x80, and_long,                       HJIT_OP_NG   )
+        HJIT_E3( 0x81, or_long,                        HJIT_OP_OG   )
+        HJIT_E3( 0x82, exclusive_or_long,              HJIT_OP_XG   )
+        HJIT_E3( 0x18, add_long_fullword,              HJIT_OP_AGF  )
+        HJIT_E3( 0x19, subtract_long_fullword,         HJIT_OP_SGF  )
+        HJIT_E3( 0x1A, add_logical_long_fullword,      HJIT_OP_ALGF )
+        HJIT_E3( 0x1B, subtract_logical_long_fullword, HJIT_OP_SLGF )
+        HJIT_E3( 0xCB, store_fullword_high,            HJIT_OP_STFH )
+        HJIT_E3( 0xCA, load_fullword_high,             HJIT_OP_LFH  )
+        #undef HJIT_E3
         default:   return;
         }
         break;
@@ -2306,7 +2388,7 @@ static void ARCH_DEP( hjit_build )( REGS* regs, const INSTR_FUNC* oct,
         memcpy( &raw[n], p, 2 );
         handlers[n] = (HJIT_HANDLER) ARCH_DEP( hjit_handler )( regs, oct, p );
         ilc[n]      = ILC( p[0] );
-        ARCH_DEP( hjit_decode_inline )( p, &inl[n] );
+        ARCH_DEP( hjit_decode_inline )( p, handlers[n] ? (INSTR_FUNC) handlers[n] : NULL, &inl[n] );
         n++;
         if (ARCH_DEP( hjit_ends_block )( p ))
             break;
