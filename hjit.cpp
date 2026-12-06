@@ -86,6 +86,10 @@ struct Block
     int                   nexits    = 0;
     ExitSlot              exits[ HJIT_MAX_BLOCK_INSTS + 1 ];
     std::vector<ExitSlot*> incoming;            /* slots linked to us  */
+    std::vector<uint64_t> pcnt;                 /* REGPROF: executions */
+    std::vector<uint32_t> pmask;                /* of each instruction,*/
+                                                /* GRs it uses (bit r),*/
+                                                /* PROF_CALL: handler  */
 };
 
 struct Backend
@@ -103,6 +107,43 @@ public:
 };
 
 inline Backend* backend( HJIT_CTX* ctx ) { return static_cast<Backend*>( ctx->priv ); }
+
+/*-------------------------------------------------------------------*/
+/* Register-use profile (HERCULES_JIT_REGPROF=1, to choose guest     */
+/* registers worth keeping in host registers, as ES40's JIT_REGPROF).*/
+/* Each compiled instruction increments its own counter (after its   */
+/* group guard, where rax and the flags are free); the emitters      */
+/* record every GR they access (GRREC) into prof_mask while that     */
+/* instruction is generated. Counts x masks go to ctx->stats when a  */
+/* block is dropped or hjit_prof_fold runs.                          */
+/*-------------------------------------------------------------------*/
+const uint32_t PROF_CALL = 1u << 16;
+thread_local uint32_t prof_mask = 0;
+inline int GRREC( int r ) { prof_mask |= 1u << (r & 15); return r; }
+
+bool prof_on()
+{
+    static const bool on = [] { const char* e = std::getenv( "HERCULES_JIT_REGPROF" );
+                                return e && *e && *e != '0'; }();
+    return on;
+}
+
+void prof_fold_block( HJIT_CTX* ctx, Block* b )
+{
+    for (size_t i = 0; i < b->pcnt.size(); i++)
+    {
+        const uint64_t c = b->pcnt[i];
+        if (!c)
+            continue;
+        ctx->stats.prof_runs += c;
+        if (b->pmask[i] & PROF_CALL)
+            ctx->stats.prof_calls += c;
+        for (int r = 0; r < 16; r++)
+            if (b->pmask[i] & (1u << r))
+                ctx->stats.prof_use[r] += c;
+        b->pcnt[i] = 0;
+    }
+}
 
 /*-------------------------------------------------------------------*/
 /* Optional perf(1) symbol map: with HERCULES_JIT_PERFMAP=<dir> every */
@@ -275,9 +316,9 @@ void emit_mem_op( x86::Assembler& a, const HJIT_LAYOUT& L,
                   const HJIT_INLINE& in, Label slow, ColdList& cold )
 {
     const x86::Gp EA = x86::rax;
-    auto GRL = [&]( int r ) { return x86::dword_ptr( REGS, (int32_t)( L.off_gr_l + 8 * r )); };
-    auto GRG = [&]( int r ) { return x86::qword_ptr( REGS, (int32_t)( L.off_gr   + 8 * r )); };
-    auto GRB = [&]( int r ) { return x86::byte_ptr ( REGS, (int32_t)( L.off_gr_l + 8 * r )); };
+    auto GRL = [&]( int r ) { return x86::dword_ptr( REGS, (int32_t)( L.off_gr_l + 8 * GRREC( r ) )); };
+    auto GRG = [&]( int r ) { return x86::qword_ptr( REGS, (int32_t)( L.off_gr   + 8 * GRREC( r ) )); };
+    auto GRB = [&]( int r ) { return x86::byte_ptr ( REGS, (int32_t)( L.off_gr_l + 8 * GRREC( r ) )); };
     auto CC  = x86::byte_ptr( REGS, (int32_t) L.off_cc );
     const int r1 = in.r1;
     const uint8_t i2 = (uint8_t) in.imm;
@@ -299,7 +340,7 @@ void emit_mem_op( x86::Assembler& a, const HJIT_LAYOUT& L,
         a.mov  ( GRL( r1 ), x86::ecx );
         break;
     case HJIT_OP_STH:
-        a.movzx( x86::ecx, x86::word_ptr( REGS, (int32_t)( L.off_gr_l + 8 * r1 )));
+        a.movzx( x86::ecx, x86::word_ptr( REGS, (int32_t)( L.off_gr_l + 8 * GRREC( r1 ) )));
         a.rol  ( x86::cx, 8 );
         a.mov  ( x86::word_ptr( EA ), x86::cx );
         break;
@@ -330,7 +371,7 @@ void emit_mem_op( x86::Assembler& a, const HJIT_LAYOUT& L,
             a.bind( ovf );
             a.test( x86::byte_ptr( REGS, (int32_t) L.off_progmask ), Imm( L.fo_mask ));
             a.jnz ( slow );
-            a.mov ( x86::dword_ptr( REGS, (int32_t)( L.off_gr_l + 8 * r1 )), x86::edx );
+            a.mov ( x86::dword_ptr( REGS, (int32_t)( L.off_gr_l + 8 * GRREC( r1 ) )), x86::edx );
             if (!skip)
                 a.mov( x86::byte_ptr( REGS, (int32_t) L.off_cc ), 3 );
             a.jmp ( done );
@@ -525,9 +566,9 @@ Alu alu_info( int op )
 void emit_alu( x86::Assembler& a, const HJIT_LAYOUT& L, const HJIT_INLINE& in,
                const Alu& u, Label slow, ColdList& cold )
 {
-    auto GRL = [&]( int r ) { return x86::dword_ptr( REGS, (int32_t)( L.off_gr_l + 8 * r )); };
-    auto GRG = [&]( int r ) { return x86::qword_ptr( REGS, (int32_t)( L.off_gr   + 8 * r )); };
-    auto GRH = [&]( int r ) { return x86::dword_ptr( REGS, (int32_t)( L.off_gr_h + 8 * r )); };
+    auto GRL = [&]( int r ) { return x86::dword_ptr( REGS, (int32_t)( L.off_gr_l + 8 * GRREC( r ) )); };
+    auto GRG = [&]( int r ) { return x86::qword_ptr( REGS, (int32_t)( L.off_gr   + 8 * GRREC( r ) )); };
+    auto GRH = [&]( int r ) { return x86::dword_ptr( REGS, (int32_t)( L.off_gr_h + 8 * GRREC( r ) )); };
     auto CC  = x86::byte_ptr( REGS, (int32_t) L.off_cc );
     const int  r1  = in.r1;
     const bool g   = u.w == 64;
@@ -672,7 +713,7 @@ void emit_alu( x86::Assembler& a, const HJIT_LAYOUT& L, const HJIT_INLINE& in,
 /*-------------------------------------------------------------------*/
 void emit_shift( x86::Assembler& a, const HJIT_LAYOUT& L, const HJIT_INLINE& in )
 {
-    auto GRG = [&]( int r ) { return x86::qword_ptr( REGS, (int32_t)( L.off_gr + 8 * r )); };
+    auto GRG = [&]( int r ) { return x86::qword_ptr( REGS, (int32_t)( L.off_gr + 8 * GRREC( r ) )); };
     const int r1 = in.r1, r3 = in.imm;
     a.mov( x86::rdx, GRG( r3 ));
     if (in.b2)
@@ -708,9 +749,9 @@ void emit_shift( x86::Assembler& a, const HJIT_LAYOUT& L, const HJIT_INLINE& in 
 /*-------------------------------------------------------------------*/
 void emit_rxsbg( x86::Assembler& a, const HJIT_LAYOUT& L, const HJIT_INLINE& in )
 {
-    auto GRL = [&]( int r ) { return x86::dword_ptr( REGS, (int32_t)( L.off_gr_l + 8 * r )); };
-    auto GRG = [&]( int r ) { return x86::qword_ptr( REGS, (int32_t)( L.off_gr   + 8 * r )); };
-    auto GRH = [&]( int r ) { return x86::dword_ptr( REGS, (int32_t)( L.off_gr_h + 8 * r )); };
+    auto GRL = [&]( int r ) { return x86::dword_ptr( REGS, (int32_t)( L.off_gr_l + 8 * GRREC( r ) )); };
+    auto GRG = [&]( int r ) { return x86::qword_ptr( REGS, (int32_t)( L.off_gr   + 8 * GRREC( r ) )); };
+    auto GRH = [&]( int r ) { return x86::dword_ptr( REGS, (int32_t)( L.off_gr_h + 8 * GRREC( r ) )); };
     const uint8_t* b = in.bytes;
     const int r1 = b[1] >> 4, r2 = b[1] & 0x0F;
     const uint8_t i3 = b[2], i4 = b[3], i5 = b[4], opcode = b[5];
@@ -853,9 +894,9 @@ void emit_inline_mem( x86::Assembler& a, const HJIT_LAYOUT& L,
     /* Effective address */
     a.mov( EA, Imm( (int64_t) in.disp ));
     if (in.x2)
-        a.add( EA, x86::qword_ptr( REGS, R( L.off_gr + 8 * in.x2 )));
+        a.add( EA, x86::qword_ptr( REGS, R( L.off_gr + 8 * GRREC( in.x2 ) )));
     if (in.b2)
-        a.add( EA, x86::qword_ptr( REGS, R( L.off_gr + 8 * in.b2 )));
+        a.add( EA, x86::qword_ptr( REGS, R( L.off_gr + 8 * GRREC( in.b2 ) )));
     a.and_( EA, x86::qword_ptr( REGS, R( L.off_amask )));
 
     /* Crosses a page? (a single byte never does) */
@@ -875,20 +916,20 @@ void emit_inline_mem( x86::Assembler& a, const HJIT_LAYOUT& L,
     case HJIT_OP_L:
         a.mov( x86::ecx, x86::dword_ptr( EA ));
         a.bswap( x86::ecx );
-        a.mov( x86::dword_ptr( REGS, R( L.off_gr_l + 8 * in.r1 )), x86::ecx );
+        a.mov( x86::dword_ptr( REGS, R( L.off_gr_l + 8 * GRREC( in.r1 ) )), x86::ecx );
         break;
     case HJIT_OP_ST:
-        a.mov( x86::ecx, x86::dword_ptr( REGS, R( L.off_gr_l + 8 * in.r1 )));
+        a.mov( x86::ecx, x86::dword_ptr( REGS, R( L.off_gr_l + 8 * GRREC( in.r1 ) )));
         a.bswap( x86::ecx );
         a.mov( x86::dword_ptr( EA ), x86::ecx );
         break;
     case HJIT_OP_LG:
         a.mov( x86::rcx, x86::qword_ptr( EA ));
         a.bswap( x86::rcx );
-        a.mov( x86::qword_ptr( REGS, R( L.off_gr + 8 * in.r1 )), x86::rcx );
+        a.mov( x86::qword_ptr( REGS, R( L.off_gr + 8 * GRREC( in.r1 ) )), x86::rcx );
         break;
     case HJIT_OP_STG:
-        a.mov( x86::rcx, x86::qword_ptr( REGS, R( L.off_gr + 8 * in.r1 )));
+        a.mov( x86::rcx, x86::qword_ptr( REGS, R( L.off_gr + 8 * GRREC( in.r1 ) )));
         a.bswap( x86::rcx );
         a.mov( x86::qword_ptr( EA ), x86::rcx );
         break;
@@ -1022,7 +1063,7 @@ void emit_ss( x86::Assembler& a, const HJIT_LAYOUT& L,
     {
         a.mov( x86::eax, Imm( d ));
         if (b)
-            a.add( x86::rax, x86::qword_ptr( REGS, R( L.off_gr + 8 * b )));
+            a.add( x86::rax, x86::qword_ptr( REGS, R( L.off_gr + 8 * GRREC( b ) )));
         a.and_( x86::rax, x86::qword_ptr( REGS, R( L.off_amask )));
         if (len > 1)
         {
@@ -1301,8 +1342,8 @@ void emit_cc( x86::Assembler& a, const HJIT_LAYOUT& L, bool is_signed )
 void emit_inline_reg( x86::Assembler& a, const HJIT_LAYOUT& L,
                       const HJIT_INLINE& in, Label slow, ColdList& cold )
 {
-    auto GRL = [&]( int r ) { return x86::dword_ptr( REGS, (int32_t)( L.off_gr_l + 8 * r )); };
-    auto GRG = [&]( int r ) { return x86::qword_ptr( REGS, (int32_t)( L.off_gr   + 8 * r )); };
+    auto GRL = [&]( int r ) { return x86::dword_ptr( REGS, (int32_t)( L.off_gr_l + 8 * GRREC( r ) )); };
+    auto GRG = [&]( int r ) { return x86::qword_ptr( REGS, (int32_t)( L.off_gr   + 8 * GRREC( r ) )); };
     const int r1 = in.r1, r2 = in.x2;
 
     switch (in.op)
@@ -1345,7 +1386,7 @@ void emit_inline_reg( x86::Assembler& a, const HJIT_LAYOUT& L,
             a.bind( ovf );      /* (rare: out of the hot path) */
             a.test( x86::byte_ptr( REGS, (int32_t) L.off_progmask ), Imm( L.fo_mask ));
             a.jnz( slow );
-            a.mov( x86::dword_ptr( REGS, (int32_t)( L.off_gr_l + 8 * r1 )), x86::edx );
+            a.mov( x86::dword_ptr( REGS, (int32_t)( L.off_gr_l + 8 * GRREC( r1 ) )), x86::edx );
             if (!skip)
                 a.mov( x86::byte_ptr( REGS, (int32_t) L.off_cc ), 3 );
             a.jmp( done );
@@ -1612,6 +1653,7 @@ static void free_block( HJIT_CTX* ctx, void* fn )
                     if (v[j] == x) { v[j] = v.back(); v.pop_back(); break; }
             }
         }
+        prof_fold_block( ctx, b );
         be->blocks.erase( it );
         delete b;
     }
@@ -1625,6 +1667,14 @@ extern "C" const void* hjit_chain_entry( HJIT_CTX* ctx, HJIT_BLOCK fn )
     auto it = be->blocks.find( (void*) fn );
     return it == be->blocks.end() ? nullptr
                                   : it->second->code + it->second->chain_off;
+}
+
+extern "C" int hjit_prof_on( void ) { return prof_on() ? 1 : 0; }
+
+extern "C" void hjit_prof_fold( HJIT_CTX* ctx )
+{
+    for (auto& kv : backend( ctx )->blocks)
+        prof_fold_block( ctx, kv.second );
 }
 
 extern "C" void hjit_drop( HJIT_CTX* ctx, HJIT_ENTRY* e )
@@ -1643,7 +1693,10 @@ extern "C" void hjit_flush( HJIT_CTX* ctx )
 {
     Backend* be = backend( ctx );
     for (auto& kv : be->blocks)
+    {
+        prof_fold_block( ctx, kv.second );
         delete kv.second;
+    }
     be->blocks.clear();
     for (uint32_t i = 0; i < HJIT_TABLE_SIZE; i++)
         if (ctx->table[i].fn)
@@ -1854,6 +1907,11 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
         ctx->stats.failed++;
         return nullptr;
     }
+    if (prof_on())
+    {
+        blk->pcnt .assign( n, 0 );      /* (never resized: the code */
+        blk->pmask.assign( n, 0 );      /*  holds &pcnt[k])         */
+    }
 
     FlagErrorHandler eh;
     CodeHolder       code;
@@ -2045,8 +2103,8 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
     {
         Label l32 = a.new_label(), l24 = a.new_label(), done = a.new_label();
         const int32_t po = (int32_t)( (uintptr_t) ips[k] - page );
-        auto GRL = x86::dword_ptr( REGS, (int32_t)( L.off_gr_l + 8 * r1 ));
-        auto GRG = x86::qword_ptr( REGS, (int32_t)( L.off_gr   + 8 * r1 ));
+        auto GRL = x86::dword_ptr( REGS, (int32_t)( L.off_gr_l + 8 * GRREC( r1 ) ));
+        auto GRG = x86::qword_ptr( REGS, (int32_t)( L.off_gr   + 8 * GRREC( r1 ) ));
         a.mov ( x86::rax, Q( L.off_aiv ));
         a.add ( x86::rax, po + ilc[k] );
         a.test( x86::byte_ptr( REGS, (int32_t) L.off_amode64 ), Imm( L.amode64_mask ));
@@ -2135,6 +2193,15 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
             }
         }
 
+        prof_mask = 0;
+        if (prof_on())
+        {
+            a.mov( x86::rax, Imm( (uint64_t)(uintptr_t) &blk->pcnt[k] ));
+            a.inc( x86::qword_ptr( x86::rax ));
+            if (!is_inl[k])
+                blk->pmask[k] = PROF_CALL;
+        }
+
         if (!is_inl[k])
         {
             /* regs->ip is already ips[k] after a handler call (the    */
@@ -2194,8 +2261,8 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
             const unsigned char* target = ips[k] + in.disp;
             const bool fast = inpage( target );
             const bool far  = !fast && glue_lookup && in.disp != 4096;
-            auto GRL = x86::dword_ptr( REGS, (int32_t)( L.off_gr_l + 8 * in.r1 ));
-            auto GRG = x86::qword_ptr( REGS, (int32_t)( L.off_gr   + 8 * in.r1 ));
+            auto GRL = x86::dword_ptr( REGS, (int32_t)( L.off_gr_l + 8 * GRREC( in.r1 ) ));
+            auto GRG = x86::qword_ptr( REGS, (int32_t)( L.off_gr   + 8 * GRREC( in.r1 ) ));
             Label taken = (fast || far) ? a.new_label() : SLOW( k );
             bool  never = false, always = false;
 
@@ -2245,8 +2312,8 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
                               || in.op == HJIT_OP_CIJ  || in.op == HJIT_OP_CGIJ;
                 if (in.op <= HJIT_OP_CLGRJ)
                 {
-                    auto R2L = x86::dword_ptr( REGS, (int32_t)( L.off_gr_l + 8 * in.x2 ));
-                    auto R2G = x86::qword_ptr( REGS, (int32_t)( L.off_gr   + 8 * in.x2 ));
+                    auto R2L = x86::dword_ptr( REGS, (int32_t)( L.off_gr_l + 8 * GRREC( in.x2 ) ));
+                    auto R2G = x86::qword_ptr( REGS, (int32_t)( L.off_gr   + 8 * GRREC( in.x2 ) ));
                     if (g) { a.mov( x86::rax, GRG ); a.cmp( x86::rax, R2G ); }
                     else   { a.mov( x86::eax, GRL ); a.cmp( x86::eax, R2L ); }
                 }
@@ -2388,7 +2455,7 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
                     a.test( Q( L.off_cr12 ), x86::rax );
                     a.jnz ( SLOW( k ));
                 }
-                a.mov( NEXT, x86::qword_ptr( REGS, (int32_t)( L.off_gr + 8 * ib.x2 )));
+                a.mov( NEXT, x86::qword_ptr( REGS, (int32_t)( L.off_gr + 8 * GRREC( ib.x2 ) )));
                 if (ib.op == HJIT_OP_BASR)
                     emit_link( k, ib.r1 );
                 a.and_( NEXT, Q( L.off_amask ));
@@ -2420,6 +2487,12 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
 
         }
         cc_skip = false;
+        if (prof_on())
+        {   /* (BASR/BCR's register target is emitted later, cold) */
+            if (in.op == HJIT_OP_BASR) GRREC( in.r1 ), GRREC( in.x2 );
+            if (in.op == HJIT_OP_BCR)  GRREC( in.x2 );
+            blk->pmask[k] = prof_mask & 0xFFFF;
+        }
         /* falls through to inst[k+1] */
     }
 

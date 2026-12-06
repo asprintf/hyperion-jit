@@ -227,6 +227,42 @@
               cpu, ctx->stats.far_branches, ctx->stats.far_slow );
       logmsg( "HJIT: CPU %02X: %"PRIu64" compiled insts with a dead cc (not computed)\n",
               cpu, ctx->stats.cc_dead );
+      if (hjit_prof_on())
+      {
+          /* Register-use profile: which GRs inline code uses most,   */
+          /* and how often a pinned GR would have to be stored and    */
+          /* reloaded (handler calls, inline fallbacks, C entries)    */
+          const HJIT_STATS* s = &ctx->stats;
+          uint64_t inl, syncs, sum = 0;
+          int order[16], i, j, k;
+          char line[400];
+          size_t len = 0;
+          hjit_prof_fold( ctx );
+          inl   = s->prof_runs - s->prof_calls;
+          syncs = s->prof_calls + s->inline_slow + s->block_runs;
+          logmsg( "HJIT: CPU %02X: regprof: %"PRIu64" insts run in code: %"PRIu64
+                  " inline, %"PRIu64" handler calls; %"PRIu64" inline fallbacks,"
+                  " %"PRIu64" block runs from C\n",
+                  cpu, s->prof_runs, inl, s->prof_calls, s->inline_slow, s->block_runs );
+          for (i = 0; i < 16; i++)
+              order[i] = i;
+          for (i = 0; i < 16; i++)            /* (sort by use, descending) */
+              for (j = i + 1; j < 16; j++)
+                  if (s->prof_use[ order[j] ] > s->prof_use[ order[i] ])
+                      { k = order[i]; order[i] = order[j]; order[j] = k; }
+          for (i = 0; i < 16; i++)
+              len += snprintf( line + len, sizeof( line ) - len, " R%d %.1f%%", order[i],
+                               inl ? 100.0 * s->prof_use[ order[i] ] / inl : 0.0 );
+          logmsg( "HJIT: CPU %02X: regprof: inline insts using:%s\n", cpu, line );
+          for (k = 1; k <= 4; k++)
+          {
+              sum += s->prof_use[ order[k-1] ];
+              logmsg( "HJIT: CPU %02X: regprof: pin top %d: %"PRIu64" inline uses"
+                      " vs %"PRIu64" syncs x %d regs (ratio %.2f)\n",
+                      cpu, k, sum, syncs, k,
+                      syncs ? (double) sum / ((double) syncs * k) : 0.0 );
+          }
+      }
       {
           int op;
           for (op = 0; op < HJIT_OP_COUNT; op++)

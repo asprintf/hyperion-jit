@@ -284,6 +284,11 @@ typedef struct HJIT_STATS
     uint64_t  interp_insts;   /* instructions interpreted by hjit_run*/
     uint64_t  cc_dead;        /* compiled insts whose cc is not set  */
                               /* (overwritten unseen: stage 9)       */
+    uint64_t  prof_runs;      /* HERCULES_JIT_REGPROF=1 only: block  */
+                              /* instructions executed (from code)   */
+    uint64_t  prof_calls;     /* ... of them handler calls           */
+    uint64_t  prof_use[16];   /* ... of them inline instructions     */
+                              /* that read or write GR r             */
     uint64_t  inlined;        /* instructions compiled inline        */
     uint64_t  inline_slow;    /* inline code fell back to handler    */
     uint64_t  inline_slow_op[ HJIT_MAX_OPS ];  /* ... by HJIT_OP_xxx */
@@ -322,6 +327,13 @@ void       hjit_link   ( HJIT_CTX* ctx, HJIT_ENTRY* e );
 /* The chain entry of a compiled block (for HJIT_ENTRY.chain)        */
 const void* hjit_chain_entry( HJIT_CTX* ctx, HJIT_BLOCK fn );
 void       hjit_destroy( HJIT_CTX* ctx );
+
+/* Register-use profile (environment HERCULES_JIT_REGPROF=1): every  */
+/* compiled instruction counts its executions; hjit_prof_fold adds   */
+/* the counts of all live blocks into ctx->stats.prof_* (dropped     */
+/* blocks are added when they are dropped).                          */
+int        hjit_prof_on( void );
+void       hjit_prof_fold( HJIT_CTX* ctx );
 void       hjit_flush  ( HJIT_CTX* ctx );              /* drop all   */
 void       hjit_drop   ( HJIT_CTX* ctx, HJIT_ENTRY* e );/* drop one  */
 
