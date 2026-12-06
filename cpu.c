@@ -262,6 +262,31 @@
                       cpu, k, sum, syncs, k,
                       syncs ? (double) sum / ((double) syncs * k) : 0.0 );
           }
+          {   /* handler calls by opcode: what to inline next */
+              uint32_t keys[30];
+              uint64_t cnt[30];
+              int n = hjit_prof_calls( ctx, keys, cnt, 30 );
+              for (i = 0; i < n; i += 10)
+              {
+                  len = 0;
+                  for (j = i; j < n && j < i + 10; j++)
+                  {
+                      const unsigned op = (keys[j] >> 16) & 0xFF, ext = keys[j] & 0xFF;
+                      char name[16];
+                      switch (keys[j] >> 24)
+                      {
+                      case 1:  snprintf( name, sizeof( name ), "%02X%02X",   op, ext ); break;
+                      case 2:  snprintf( name, sizeof( name ), "%02Xx%X",    op, ext ); break;
+                      case 3:  snprintf( name, sizeof( name ), "%02X..%02X", op, ext ); break;
+                      default: snprintf( name, sizeof( name ), "%02X",       op );      break;
+                      }
+                      len += snprintf( line + len, sizeof( line ) - len, " %s %.2f%%", name,
+                                       s->prof_runs ? 100.0 * cnt[j] / s->prof_runs : 0.0 );
+                  }
+                  logmsg( "HJIT: CPU %02X: regprof: handler calls by opcode (%% of insts run in code):%s\n",
+                          cpu, line );
+              }
+          }
       }
       {
           int op;

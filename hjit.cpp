@@ -46,6 +46,7 @@
 
 #include <asmjit/x86.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -88,6 +89,7 @@ struct Block
     std::vector<ExitSlot*> incoming;            /* slots linked to us  */
     std::vector<uint64_t> pcnt;                 /* REGPROF: executions */
     std::vector<uint32_t> pmask;                /* of each instruction,*/
+    std::vector<uint32_t> pop;                  /* opcode key (prof_op)*/
                                                 /* GRs it uses (bit r),*/
                                                 /* PROF_CALL: handler  */
 };
@@ -97,6 +99,8 @@ struct Backend
     JitRuntime   rt;
     HJIT_LAYOUT  layout;
     std::unordered_map<void*, Block*> blocks;   /* by code address     */
+    std::unordered_map<uint32_t, uint64_t> op_calls; /* REGPROF: handler */
+                                                /* calls by opcode key */
 };
 
 class FlagErrorHandler : public ErrorHandler
@@ -128,6 +132,28 @@ bool prof_on()
     return on;
 }
 
+/* Opcode key of the instruction at p (length ilc), with the       */
+/* extended opcode where z/Architecture has one: kind<<24 | op<<16 |*/
+/* ext; kind 0 none, 1 byte 1 (01 B2 B3 B9 E5), 2 low nibble of     */
+/* byte 1 (A5 A7 C0 C2 C4 C6 C8 CC), 3 byte 5 (E3 E6 E7 EB EC ED)    */
+uint32_t prof_op( const unsigned char* p, int ilc )
+{
+    const uint32_t b0 = p[0];
+    switch (b0)
+    {
+    case 0x01: case 0xB2: case 0xB3: case 0xB9: case 0xE5:
+        return (1u << 24) | (b0 << 16) | p[1];
+    case 0xA5: case 0xA7: case 0xC0: case 0xC2: case 0xC4:
+    case 0xC6: case 0xC8: case 0xCC:
+        return (2u << 24) | (b0 << 16) | (p[1] & 0x0F);
+    case 0xE3: case 0xE6: case 0xE7: case 0xEB: case 0xEC: case 0xED:
+        if (ilc == 6)
+            return (3u << 24) | (b0 << 16) | p[5];
+        break;
+    }
+    return b0 << 16;
+}
+
 void prof_fold_block( HJIT_CTX* ctx, Block* b )
 {
     for (size_t i = 0; i < b->pcnt.size(); i++)
@@ -137,7 +163,10 @@ void prof_fold_block( HJIT_CTX* ctx, Block* b )
             continue;
         ctx->stats.prof_runs += c;
         if (b->pmask[i] & PROF_CALL)
+        {
             ctx->stats.prof_calls += c;
+            backend( ctx )->op_calls[ b->pop[i] ] += c;
+        }
         for (int r = 0; r < 16; r++)
             if (b->pmask[i] & (1u << r))
                 ctx->stats.prof_use[r] += c;
@@ -1677,6 +1706,21 @@ extern "C" void hjit_prof_fold( HJIT_CTX* ctx )
         prof_fold_block( ctx, kv.second );
 }
 
+extern "C" int hjit_prof_calls( HJIT_CTX* ctx, uint32_t keys[], uint64_t counts[], int max )
+{
+    std::vector< std::pair<uint64_t, uint32_t> > v;
+    for (auto& kv : backend( ctx )->op_calls)
+        v.push_back( { kv.second, kv.first } );
+    std::sort( v.begin(), v.end(), []( const auto& x, const auto& y ) { return x.first > y.first; } );
+    int n = 0;
+    for (; n < max && n < (int) v.size(); n++)
+    {
+        keys[n]   = v[n].second;
+        counts[n] = v[n].first;
+    }
+    return n;
+}
+
 extern "C" void hjit_drop( HJIT_CTX* ctx, HJIT_ENTRY* e )
 {
     if (e->fn)
@@ -1911,6 +1955,7 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
     {
         blk->pcnt .assign( n, 0 );      /* (never resized: the code */
         blk->pmask.assign( n, 0 );      /*  holds &pcnt[k])         */
+        blk->pop  .assign( n, 0 );
     }
 
     FlagErrorHandler eh;
@@ -2199,7 +2244,10 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
             a.mov( x86::rax, Imm( (uint64_t)(uintptr_t) &blk->pcnt[k] ));
             a.inc( x86::qword_ptr( x86::rax ));
             if (!is_inl[k])
+            {
                 blk->pmask[k] = PROF_CALL;
+                blk->pop  [k] = prof_op( ips[k], ilc[k] );
+            }
         }
 
         if (!is_inl[k])

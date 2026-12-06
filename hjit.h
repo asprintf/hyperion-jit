@@ -334,6 +334,10 @@ void       hjit_destroy( HJIT_CTX* ctx );
 /* blocks are added when they are dropped).                          */
 int        hjit_prof_on( void );
 void       hjit_prof_fold( HJIT_CTX* ctx );
+/* Handler calls from compiled code by opcode (after hjit_prof_fold):*/
+/* the 'max' most frequent, keys as kind<<24 | op<<16 | ext (kind 0: */
+/* no extension, 1: byte 1, 2: low nibble of byte 1, 3: byte 5)      */
+int        hjit_prof_calls( HJIT_CTX* ctx, uint32_t keys[], uint64_t counts[], int max );
 void       hjit_flush  ( HJIT_CTX* ctx );              /* drop all   */
 void       hjit_drop   ( HJIT_CTX* ctx, HJIT_ENTRY* e );/* drop one  */
 
