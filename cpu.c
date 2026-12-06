@@ -144,6 +144,10 @@
           layout.off_psw_ia      = offsetof( REGS, psw.IA_G );
           layout.off_cr12        = offsetof( REGS, CR_G( 12 ));
           layout.cr12_brtrace    = Z_CR12_BRTRACE;
+          layout.off_tlb_storkey = offsetof( REGS, tlb.storkey[0] );
+          layout.skey_pair       = IS_DOUBLE_KEYED_4K_BYTE_BLOCK( 4 ) ? 1 : 0;
+          static_assert( sizeof( ((REGS*)0)->tlb.storkey[0] ) == 8, "storkey" );
+          static_assert( (STORKEY_REF | STORKEY_CHANGE) == HJIT_SKEY_RC, "skey" );
           static_assert( sizeof( ((REGS*)0)->psw.IA_G ) == 8, "IA" );
           static_assert( INVALID_AIE == NULL, "aie" );
 
@@ -2160,6 +2164,7 @@ static inline void ARCH_DEP( hjit_decode_inline )( const BYTE* ip,
     static_assert( PAGEFRAME_BYTEMASK == HJIT_Z_PAGE_BYTEMASK,  "page" );
     static_assert( ACC_READ  == HJIT_ACC_READ  && ACCTYPE_READ  == ACC_READ,  "acc" );
     static_assert( ACC_WRITE == HJIT_ACC_WRITE && ACCTYPE_WRITE == ACC_WRITE, "acc" );
+    static_assert( ACC_CHECK == HJIT_ACC_CHECK && ACCTYPE_WRITE_SKP == ACC_CHECK, "acc" );
     static_assert( USE_ARMODE > 15, "arn" );
     static_assert( sizeof( ((REGS*)0)->aea_ar_struct[0] ) == 4, "aea_ar" );
     static_assert( sizeof( ((REGS*)0)->tlbID ) == 4, "tlbID" );
@@ -2315,6 +2320,19 @@ static inline void ARCH_DEP( hjit_decode_inline )( const BYTE* ip,
         in->x2   = 0;
         in->b2   = ip[2] >> 4;
         in->disp = ((ip[2] & 0x0F) << 8) | ip[3];
+        return;
+
+    /* Stage 10 SS-a: op ll b1d1 b2d2 */
+    case 0xD2: case 0xD5: case 0xD7:
+        if      (ip[0] == 0xD2 && f == ARCH_DEP( move_character ))            in->op = HJIT_OP_MVC;
+        else if (ip[0] == 0xD5 && f == ARCH_DEP( compare_logical_character )) in->op = HJIT_OP_CLC;
+        else if (ip[0] == 0xD7 && f == ARCH_DEP( exclusive_or_character ))    in->op = HJIT_OP_XC;
+        else return;
+        in->r1   = ip[2] >> 4;                              /* b1 */
+        in->imm  = ((ip[2] & 0x0F) << 8) | ip[3];           /* d1 */
+        in->x2   = 0;
+        in->b2   = ip[4] >> 4;
+        in->disp = ((ip[4] & 0x0F) << 8) | ip[5];
         return;
 
     /* RS: op r1r3 b2d2; RSY: EB r1r3 b2dl dh op (no index reg) */

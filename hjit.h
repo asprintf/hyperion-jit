@@ -109,6 +109,11 @@ typedef struct HJIT_LAYOUT
     uint8_t amode_mask;     /* ... and its mask                      */
     size_t  off_cr12;       /* CR_G(12) (U64)                        */
     uint64_t cr12_brtrace;  /* CR12_BRTRACE                          */
+
+    /* Stage 10 (MVC / XC: the storage key's reference/change bits)  */
+    size_t  off_tlb_storkey;/* tlb.storkey[0] (BYTE*)                */
+    int     skey_pair;      /* 1: two key bytes per 4K page (even,   */
+                            /* odd; IS_DOUBLE_KEYED_4K_BYTE_BLOCK)   */
 }
 HJIT_LAYOUT;
 
@@ -120,6 +125,8 @@ HJIT_LAYOUT;
 #define HJIT_Z_PAGE_BYTEMASK   0xFFF                   /* PAGEFRAME_BYTEMASK */
 #define HJIT_ACC_WRITE         0x02                    /* ACC_WRITE      */
 #define HJIT_ACC_READ          0x04                    /* ACC_READ       */
+#define HJIT_ACC_CHECK         0x01                    /* ACC_CHECK      */
+#define HJIT_SKEY_RC           0x06    /* STORKEY_REF | STORKEY_CHANGE   */
 
 /* Instructions the backend can generate inline (z/Arch mode only).  */
 /* Anything unusual (PER on, page crossing, TLB miss, AEA not set    */
@@ -219,6 +226,12 @@ enum
     HJIT_OP_BASR,           /* 0D    BASR  r1,r2   (r2 in x2, != 0)  */
     HJIT_OP_BCR,            /* 07    BCR   m1,r2   (m1 in r1, both   */
                             /*       != 0; r2 in x2)                 */
+
+    /* Stage 10: storage-to-storage, SS-a d1(l,b1),d2(b2): r1 = b1,  */
+    /* imm = d1, b2, disp = d2, x2 = 0; length - 1 = bytes[1]        */
+    HJIT_OP_MVC,            /* D2    MVC                             */
+    HJIT_OP_CLC,            /* D5    CLC                             */
+    HJIT_OP_XC,             /* D7    XC                              */
     HJIT_OP_COUNT
 };
 #define HJIT_MAX_OPS  128       /* stats.inline_slow_op size        */

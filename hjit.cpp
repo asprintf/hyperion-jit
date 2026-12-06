@@ -186,15 +186,18 @@ thread_local bool cc_skip = false;
 /* TLB fast path of maddr_l (dat.h), z/Architecture: rax = virtual   */
 /* address in, mainstor address out; any miss -> 'slow'. aea_ix =    */
 /* 5 + arn (b2 for operands, USE_INST_SPACE (-1) for instructions).  */
-/* Clobbers rcx, rdx, rsi, rdi.                                      */
+/* acc_type: the TLB access bit to test (0: ACC_WRITE if is_store,   */
+/* else ACC_READ); is_store: no fetchok shortcut (any non-read).     */
+/* Clobbers rcx, rdx, rsi, rdi; rdx = the TLB index on a hit.        */
 /*-------------------------------------------------------------------*/
 void emit_tlb( x86::Assembler& a, const HJIT_LAYOUT& L, int aea_ix,
-               bool is_store, Label slow )
+               bool is_store, Label slow, uint8_t acc_type = 0 )
 {
     const x86::Gp EA   = x86::rax;
     const x86::Gp CRN  = x86::rcx;
     const x86::Gp IX   = x86::rdx;
-    const uint8_t acc  = is_store ? HJIT_ACC_WRITE : HJIT_ACC_READ;
+    const uint8_t acc  = acc_type ? acc_type
+                       : is_store ? HJIT_ACC_WRITE : HJIT_ACC_READ;
     Label asd_ok = a.new_label();
     Label key_ok = a.new_label();
     auto R = [&]( size_t off ) { return (int32_t) off; };
@@ -903,6 +906,369 @@ void emit_inline_mem( x86::Assembler& a, const HJIT_LAYOUT& L,
 }
 
 /*-------------------------------------------------------------------*/
+/* Stage 10: AVX2 vectors for MVC / CLC / XC (host check once; the   */
+/* environment variable HERCULES_JIT_NOAVX=1 forces the 8/4/2/1-byte */
+/* path, to test it on an AVX2 host)                                 */
+/*-------------------------------------------------------------------*/
+static bool vec_ok()
+{
+    static const bool ok = CpuInfo::host().features().x86().has_avx2()
+                        && !std::getenv( "HERCULES_JIT_NOAVX" );
+    return ok;
+}
+
+/* Split len bytes into non-overlapping pieces, left to right */
+struct SsChunk { int off, w; };
+static std::vector< SsChunk > ss_chunks( int len, bool vec )
+{
+    static const int sizes[] = { 32, 16, 8, 4, 2, 1 };
+    std::vector< SsChunk > v;
+    int off = 0;
+    while (off < len)
+        for (int w : sizes)
+            if (w <= len - off && (vec || w <= 8))
+            {
+                v.push_back( { off, w } );
+                off += w;
+                break;
+            }
+    return v;
+}
+
+/*-------------------------------------------------------------------*/
+/* Stage 10: inline MVC / CLC / XC (SS-a, z/Architecture).           */
+/*                                                                   */
+/* Mirrors, for the case where neither operand crosses a page and    */
+/* both hit the TLB, the handlers (general1.c, vstore.h):            */
+/*   SS_L: ea = (d + GR_G(b)) & psw.amask, b = 0: d; len = l + 1     */
+/*   PER_ZEROADDR_XCHECK2: nothing when PER is off; TXFC_INSTR_CHECK:*/
+/*   nothing outside a constrained transaction (txf_tnd == 0 here)   */
+/*   MVC  move_chars: MADDRL op2 READ, op1 WRITE_SKP, concpy, then   */
+/*        *sk1 |= REF|CHANGE. concpy copies left to right, 8 bytes   */
+/*        at a time only when |dst - src| > 7, else byte by byte:    */
+/*        the result is always that of a byte-serial copy (MVC       */
+/*        1(n,R),0(R) propagates the first byte).                    */
+/*   CLC  MADDRL op1, op2 READ; cc = memcmp: 0 equal, 1 op1 low, 2   */
+/*   XC   MADDRL op1 WRITE_SKP, op2 READ; same host address: memset  */
+/*        0, cc 0; else byte by byte *d++ ^= *s++, cc 1 if any       */
+/*        result byte != 0; then the key's REF|CHANGE bits.          */
+/* Operand 1 of MVC/XC: length 1 is a plain ACCTYPE_WRITE access   */
+/* (MADDR, no key update after); longer ones test the TLB like       */
+/* WRITE_SKP (ACC_CHECK) and then need the key's REF and CHANGE bits */
+/* already on where the handler ORs them (MVC: the byte              */
+/* tlb.storkey[ix]; XC, or_storage_key_by_ptr: both bytes of the     */
+/* page when the keys are 2K), so that OR would change nothing; if   */
+/* not, the handler runs (and sets them, so the next time is inline).*/
+/* The copy runs                                                     */
+/* in pieces of 32/16 (AVX2) and 8/4/2/1 bytes, left to right; each  */
+/* piece is read before it is written, which equals a byte-serial    */
+/* copy unless 0 < dst - src < len: that overlap (cold) fills with   */
+/* the byte at src when dst == src + 1 (MVC 1(n,R),0(R), what a      */
+/* byte-serial copy gives), else uses rep movsb (byte-serial by      */
+/* definition). XC with an overlap other than the                    */
+/* same address goes to the handler.                                 */
+/* Any check that fails jumps to 'slow' with nothing changed.        */
+/* Clobbers rax rcx rdx rsi rdi r8 r9, xmm/ymm 0-1.                  */
+/*-------------------------------------------------------------------*/
+void emit_ss( x86::Assembler& a, const HJIT_LAYOUT& L,
+              const HJIT_INLINE& in, Label slow, ColdList& cold )
+{
+    const x86::Gp P1  = x86::rax;       /* operand 1 host address  */
+    const x86::Gp P2  = x86::r8;        /* operand 2 host address  */
+    const x86::Gp ACC = x86::r9;        /* XC: OR of result pieces */
+    const int  len  = in.bytes[1] + 1;
+    const int  b1   = in.r1;
+    const int  d1   = in.imm;
+    const bool same = b1 == in.b2 && d1 == in.disp;
+    const bool st1  = in.op != HJIT_OP_CLC;
+    const auto pieces = ss_chunks( len, vec_ok() );
+    bool ymm = false;
+    for (const SsChunk& c : pieces)
+        ymm |= c.w == 32;
+    auto R  = [&]( size_t off ) { return (int32_t) off; };
+    auto CC = x86::byte_ptr( REGS, R( L.off_cc ));
+    auto V  = [&]( int i, int w ) { return w == 32 ? x86::ymm( i ) : x86::xmm( i ); };
+    auto GPw = [&]( x86::Gp r, int w )  /* rcx -> cl/cx/ecx/rcx */
+    {
+        return w == 1 ? r.r8() : w == 2 ? r.r16() : w == 4 ? r.r32() : r.r64();
+    };
+
+    /* Operand 1 access of MVC/XC (see above) */
+    const uint8_t wr_acc = len > 1 ? HJIT_ACC_CHECK : HJIT_ACC_WRITE;
+
+    /* After emit_tlb (rdx = TLB index): REF|CHANGE already on in the */
+    /* key byte(s) the handler would OR, else -> slow                 */
+    auto key_rc = [&]( bool both )
+    {
+        a.mov( x86::rcx, x86::qword_ptr( REGS, x86::rdx, 3, R( L.off_tlb_storkey )));
+        if (both && L.skey_pair)
+        {   /* (storkeys is 4K-aligned: the pair is at ptr & ~1) */
+            a.and_ ( x86::rcx, -2 );
+            a.movzx( x86::ecx, x86::word_ptr( x86::rcx ));
+            a.and_ ( x86::ecx, HJIT_SKEY_RC * 0x0101 );
+            a.cmp  ( x86::ecx, HJIT_SKEY_RC * 0x0101 );
+        }
+        else
+        {
+            a.movzx( x86::ecx, x86::byte_ptr( x86::rcx ));
+            a.and_ ( x86::ecx, HJIT_SKEY_RC );
+            a.cmp  ( x86::ecx, HJIT_SKEY_RC );
+        }
+        a.jne( slow );
+    };
+
+    /* Effective address into rax, page crossing -> slow */
+    auto ea = [&]( int b, int32_t d )
+    {
+        a.mov( x86::eax, Imm( d ));
+        if (b)
+            a.add( x86::rax, x86::qword_ptr( REGS, R( L.off_gr + 8 * b )));
+        a.and_( x86::rax, x86::qword_ptr( REGS, R( L.off_amask )));
+        if (len > 1)
+        {
+            a.mov( x86::ecx, x86::eax );
+            a.and_( x86::ecx, HJIT_Z_PAGE_BYTEMASK );
+            a.cmp( x86::ecx, HJIT_Z_PAGE_BYTEMASK + 1 - len );
+            a.ja( slow );
+        }
+    };
+
+    /* XC d(l,b),d(b) (the usual way to clear storage): one address. */
+    /* Its write hit implies the read hit (same entry: acc has READ, */
+    /* the key test passes for both).                                */
+    if (in.op == HJIT_OP_XC && same)
+    {
+        ea( b1, d1 );
+        emit_tlb( a, L, 5 + b1, true, slow, wr_acc );
+        if (len > 1)
+            key_rc( true );
+        a.xor_( x86::ecx, x86::ecx );
+        if (vec_ok() && len >= 16)
+            a.vpxor( x86::xmm0, x86::xmm0, x86::xmm0 );
+        for (const SsChunk& c : pieces)
+        {
+            if (c.w >= 16) a.vmovdqu( x86::ptr( P1, c.off ), V( 0, c.w ));
+            else           a.mov( x86::ptr( P1, c.off, c.w ), GPw( x86::rcx, c.w ));
+        }
+        if (ymm)
+            a.vzeroupper();
+        if (!cc_skip)
+            a.mov( CC, 0 );
+        return;
+    }
+
+    /* Operand 2 (read), then operand 1 */
+    ea( in.b2, in.disp );
+    emit_tlb( a, L, 5 + in.b2, false, slow );
+    a.mov( P2, P1 );
+    ea( b1, d1 );
+    emit_tlb( a, L, 5 + b1, st1, slow, st1 ? wr_acc : 0 );
+    if (st1 && len > 1)
+        key_rc( in.op == HJIT_OP_XC );
+
+    switch (in.op)
+    {
+    case HJIT_OP_MVC:
+    {
+        if (len > 1)
+        {   /* 0 < dst - src < len: byte-serial copy (cold) */
+            Label serial = a.new_label(), done = a.new_label();
+            a.mov( x86::rcx, P1 );
+            a.sub( x86::rcx, P2 );
+            a.dec( x86::rcx );
+            a.cmp( x86::rcx, len - 1 );
+            a.jb ( serial );
+            for (const SsChunk& c : pieces)
+            {
+                if (c.w >= 16)
+                {
+                    a.vmovdqu( V( 0, c.w ), x86::ptr( P2, c.off ));
+                    a.vmovdqu( x86::ptr( P1, c.off ), V( 0, c.w ));
+                }
+                else
+                {
+                    a.mov( GPw( x86::rcx, c.w ), x86::ptr( P2, c.off, c.w ));
+                    a.mov( x86::ptr( P1, c.off, c.w ), GPw( x86::rcx, c.w ));
+                }
+            }
+            if (ymm)
+                a.vzeroupper();
+            a.bind( done );
+            cold.push_back( [&a, serial, done, len, pieces, ymm, V, GPw]
+            {
+                /* rcx = dst - src - 1. dst == src + 1 (MVC 1(n,R),0(R)) */
+                /* propagates the byte at src: fill with it              */
+                Label movsb = a.new_label();
+                a.bind( serial );
+                a.test( x86::rcx, x86::rcx );
+                a.jnz ( movsb );
+                a.movzx( x86::ecx, x86::byte_ptr( x86::r8 ));
+                bool vec = false, gp = false;
+                for (const SsChunk& c : pieces)
+                    (c.w >= 16 ? vec : gp) = true;
+                if (vec)
+                {
+                    a.vmovd( x86::xmm0, x86::ecx );
+                    a.vpbroadcastb( ymm ? x86::ymm0 : x86::xmm0, x86::xmm0 );
+                }
+                if (gp)
+                {
+                    a.mov ( x86::rdx, Imm( (int64_t) 0x0101010101010101LL ));
+                    a.imul( x86::rcx, x86::rdx );
+                }
+                for (const SsChunk& c : pieces)
+                {
+                    if (c.w >= 16) a.vmovdqu( x86::ptr( x86::rax, c.off ), V( 0, c.w ));
+                    else           a.mov( x86::ptr( x86::rax, c.off, c.w ), GPw( x86::rcx, c.w ));
+                }
+                if (ymm)
+                    a.vzeroupper();
+                a.jmp( done );
+                a.bind( movsb );
+                a.mov( x86::rdi, x86::rax );
+                a.mov( x86::rsi, x86::r8 );
+                a.mov( x86::ecx, len );
+                static const uint8_t rep_movsb[] = { 0xF3, 0xA4 };
+                a.embed( rep_movsb, sizeof( rep_movsb ));
+                a.jmp( done );
+            });
+        }
+        else
+        {
+            a.mov( x86::cl, x86::byte_ptr( P2 ));
+            a.mov( x86::byte_ptr( P1 ), x86::cl );
+        }
+        break;
+    }
+
+    case HJIT_OP_XC:
+    {
+        if (len > 1)
+        {   /* 0 < |dst - src| < len -> handler (byte-serial xor) */
+            Label ok = a.new_label();
+            a.mov ( x86::rcx, P1 );
+            a.sub ( x86::rcx, P2 );
+            a.jz  ( ok );
+            a.add ( x86::rcx, len - 1 );
+            a.cmp ( x86::rcx, 2 * len - 2 );
+            a.jbe ( slow );
+            a.bind( ok );
+        }
+        const bool cc = !cc_skip;
+        bool vacc = false, gacc = false;
+        if (cc)
+            for (const SsChunk& c : pieces)
+                (c.w >= 16 ? vacc : gacc) = true;
+        if (gacc) a.xor_( x86::r9d, x86::r9d );
+        if (vacc) a.vpxor( x86::xmm1, x86::xmm1, x86::xmm1 );
+        for (const SsChunk& c : pieces)
+        {
+            if (c.w >= 16)
+            {
+                a.vmovdqu( V( 0, c.w ), x86::ptr( P2, c.off ));
+                a.vpxor  ( V( 0, c.w ), V( 0, c.w ), x86::ptr( P1, c.off ));
+                a.vmovdqu( x86::ptr( P1, c.off ), V( 0, c.w ));
+                if (cc)
+                    a.vpor( V( 1, c.w ), V( 1, c.w ), V( 0, c.w ));
+            }
+            else
+            {
+                const x86::Gp t = GPw( x86::rcx, c.w );
+                if (c.w < 4) a.movzx( x86::ecx, x86::ptr( P2, c.off, c.w ));
+                else         a.mov  ( t, x86::ptr( P2, c.off, c.w ));
+                a.xor_( t, x86::ptr( P1, c.off, c.w ));
+                a.mov ( x86::ptr( P1, c.off, c.w ), t );
+                if (cc)
+                    a.or_( ACC, x86::rcx );     /* (rcx zero-extended) */
+            }
+        }
+        if (cc)
+        {   /* cc = any result byte != 0 */
+            if (vacc && gacc)
+            {
+                a.vptest( V( 1, ymm ? 32 : 16 ), V( 1, ymm ? 32 : 16 ));
+                a.setnz ( x86::cl );
+                a.test  ( ACC, ACC );
+                a.setnz ( x86::dl );
+                a.or_   ( x86::cl, x86::dl );
+            }
+            else if (vacc)
+            {
+                a.vptest( V( 1, ymm ? 32 : 16 ), V( 1, ymm ? 32 : 16 ));
+                a.setnz ( x86::cl );
+            }
+            else
+            {
+                a.test  ( ACC, ACC );
+                a.setnz ( x86::cl );
+            }
+            a.mov( CC, x86::cl );
+        }
+        if (ymm)
+            a.vzeroupper();
+        break;
+    }
+
+    case HJIT_OP_CLC:
+    {
+        /* Pieces compared as big-endian unsigned numbers; the first  */
+        /* unequal one decides (the flags of its cmp go to emit_cc).  */
+        Label fin = a.new_label();
+        for (size_t i = 0; i < pieces.size(); i++)
+        {
+            const SsChunk c = pieces[i];
+            const bool last = i + 1 == pieces.size();
+            if (c.w >= 16)
+            {   /* equal -> mask all ones; else first differing byte */
+                Label diff = a.new_label();
+                a.vmovdqu  ( V( 0, c.w ), x86::ptr( P1, c.off ));
+                a.vpcmpeqb ( V( 0, c.w ), V( 0, c.w ), x86::ptr( P2, c.off ));
+                a.vpmovmskb( x86::ecx, V( 0, c.w ));
+                a.cmp      ( x86::ecx, c.w == 32 ? -1 : 0xFFFF );
+                a.jne      ( diff );        /* (equal: ZF=1 CF=0) */
+                cold.push_back( [&a, diff, fin, off = c.off]
+                {
+                    a.bind( diff );
+                    a.not_ ( x86::ecx );
+                    a.bsf  ( x86::ecx, x86::ecx );
+                    a.movzx( x86::edx, x86::byte_ptr( x86::r8,  x86::rcx, 0, off ));
+                    a.movzx( x86::ecx, x86::byte_ptr( x86::rax, x86::rcx, 0, off ));
+                    a.cmp  ( x86::ecx, x86::edx );
+                    a.jmp  ( fin );
+                });
+            }
+            else
+            {
+                const x86::Gp t1 = c.w == 8 ? x86::rcx : x86::ecx;
+                const x86::Gp t2 = c.w == 8 ? x86::rdx : x86::edx;
+                if (c.w < 4)
+                {
+                    a.movzx( x86::ecx, x86::ptr( P1, c.off, c.w ));
+                    a.movzx( x86::edx, x86::ptr( P2, c.off, c.w ));
+                    if (c.w == 2) { a.rol( x86::cx, 8 ); a.rol( x86::dx, 8 ); }
+                }
+                else
+                {
+                    a.mov  ( t1, x86::ptr( P1, c.off, c.w ));
+                    a.mov  ( t2, x86::ptr( P2, c.off, c.w ));
+                    a.bswap( t1 );
+                    a.bswap( t2 );
+                }
+                a.cmp( t1, t2 );
+                if (!last)
+                    a.jne( fin );
+            }
+        }
+        a.bind( fin );
+        if (ymm)
+            a.vzeroupper();             /* (keeps the flags) */
+        emit_cc( a, L, false );
+        break;
+    }
+    }
+}
+
+/*-------------------------------------------------------------------*/
 /* psw.cc = (a < b) ? 1 : (a > b) ? 2 : 0, from the flags of the     */
 /* preceding cmp/test. Clobbers al, cl.                              */
 /*-------------------------------------------------------------------*/
@@ -1392,6 +1758,7 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
         case HJIT_OP_MVI: case HJIT_OP_NI:  case HJIT_OP_OI:  case HJIT_OP_XI:
         case HJIT_OP_STM: case HJIT_OP_STMG:
         case HJIT_OP_STY: case HJIT_OP_STFH:
+        case HJIT_OP_MVC: case HJIT_OP_XC:
             return true;
         default:
             return false;
@@ -1422,6 +1789,7 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
         case HJIT_OP_MVI: case HJIT_OP_CLI: case HJIT_OP_TM:
         case HJIT_OP_NI:  case HJIT_OP_OI:  case HJIT_OP_XI:
         case HJIT_OP_STM: case HJIT_OP_LM:  case HJIT_OP_STMG: case HJIT_OP_LMG:
+        case HJIT_OP_MVC: case HJIT_OP_CLC: case HJIT_OP_XC:
             return true;
         default:
             return alu_info( inl[k].op ).mem;
@@ -1444,6 +1812,7 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
         case HJIT_OP_LT:  case HJIT_OP_LTG: case HJIT_OP_CLI: case HJIT_OP_TM:
         case HJIT_OP_NI:  case HJIT_OP_OI:  case HJIT_OP_XI:
         case HJIT_OP_SRAG:
+        case HJIT_OP_CLC: case HJIT_OP_XC:
             return true;
         case HJIT_OP_RXSBG:             /* RISBG RNSBG ROSBG RXSBG */
             return inl[k].bytes[5] == 0x55 || inl[k].bytes[5] == 0x54
@@ -1796,6 +2165,10 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
         case HJIT_OP_NI:  case HJIT_OP_OI:  case HJIT_OP_XI:
         case HJIT_OP_STM: case HJIT_OP_LM:  case HJIT_OP_STMG: case HJIT_OP_LMG:
             emit_inline_mem( a, L, in, SLOW( k ), cold );
+            break;
+
+        case HJIT_OP_MVC: case HJIT_OP_CLC: case HJIT_OP_XC:
+            emit_ss( a, L, in, SLOW( k ), cold );
             break;
 
         default:
