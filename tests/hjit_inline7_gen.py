@@ -6,6 +6,10 @@
 #       expected values: run it with HERCULES_JIT=0 to get them)
 #   python3 tests/hjit_inline7_gen.py interp.out > tests/hjit_inline7.tst
 #       (expected values taken from an interpreter run's output)
+#   python3 tests/hjit_inline7_gen.py --fuzz SEED [interp.out]
+#       random cases instead (tests/hjit_fuzz_ss.sh runs many seeds and
+#       compares the JIT with the interpreter; tests/hjit_fuzz_ss.tst is
+#       seed 1 with expected values)
 #
 # Each pass resets a 16K work area from a pristine copy (MVCL: never
 # inlined), runs the cases below, tallies every cc and folds a checksum of
@@ -19,6 +23,11 @@
 # is dead, and the storage key of one page (SSKE clears reference and
 # change before the cases, ISKE after them). The interpreter's results are the expected values.
 import re, sys, random
+
+args = sys.argv[1:]
+FUZZ = None
+if args[:1] == ["--fuzz"]:
+    FUZZ = int(args[1]); args = args[2:]
 
 CODE  = 0x1000
 TALLY = 0x3000
@@ -77,6 +86,16 @@ def setcc(n):
 # --- the pristine work area and its allocator
 rnd = random.Random(10)
 mem = bytearray(rnd.randrange(256) for _ in range(WLEN))
+if FUZZ is not None:
+    # second half = first half with a few bytes changed (X'80' / X'7F'
+    # among them), so that CLC of mirrored operands is mostly equal
+    frnd = random.Random(FUZZ)
+    H = WLEN // 2
+    mem[H:] = mem[:H]
+    for _ in range(H // 128):
+        o = frnd.randrange(H)
+        mem[H + o] = frnd.choice([0x7F, 0x80, mem[o] ^ 1, frnd.randrange(256)])
+        if mem[H + o] in (0x7F, 0x80): mem[o] = mem[H + o] ^ 0xFF
 cur = [0]
 # crossing regions: a 128-byte window at each inner page boundary, kept
 # free of the other regions
@@ -182,6 +201,50 @@ def cases():
     s = alloc(5); d = alloc(5); ss(0xD7, d, 5, s); I(rre(0x21, 3, 3), "CLGR R3,R3  (XC cc dead)")
     tally("XC5 dead")
 
+def fuzz_cases(seed):
+    """random MVC/CLC/XC: lengths, overlaps (both ways, d=1, same
+    address), page crossings, the invalid page, mirrored CLC operands,
+    cc set before / tallied after / dead, SSKE clearing reference and
+    change of a work page in between (the inline key check)"""
+    r = random.Random(seed)
+    END = WORK + WLEN
+    def length():
+        k = r.random()
+        return r.randint(1, 16) if k < .5 else r.randint(17, 64) if k < .75 else r.randint(65, 256)
+    def addr(n):
+        k = r.random()
+        if k < .03: return BAD + r.randrange(0x1000 - n + 1)     # invalid page
+        if k < .10: return END - r.randint(1, n)                 # into it
+        if k < .25:                                              # page crossing
+            b = WORK + 0x1000 * r.randint(1, WLEN // 0x1000 - 1)
+            return b - r.randint(1, n - 1) if n > 1 else b
+        return WORK + r.randrange(WLEN - n + 1)
+    def clamp(a, n):
+        if BAD <= a < BAD + 0x1000: return a
+        return min(max(a, WORK), END - 1)
+    for i in range(180):
+        op = r.choices([0xD2, 0xD7, 0xD5], [45, 25, 30])[0]
+        n = length()
+        a1 = addr(n)
+        k = r.random()
+        if k < .25 and not (BAD <= a1 < END + 0x1000 and a1 >= END):
+            a2 = clamp(a1 + r.choice([0, 1, -1, 2, -2, r.randint(-n - 1, n + 1)]), n)
+        elif k < .45 and op == 0xD5 and WORK <= a1 < END:
+            h = WLEN // 2
+            a2 = clamp(a1 + h if a1 < WORK + h else a1 - h, n)
+        else:
+            a2 = addr(n)
+        if r.random() < .3: setcc(r.randrange(3))
+        if r.random() < .05:
+            k = r.randrange(WLEN // 0x1000)
+            I(ri(0, 9, 0), "LGHI R0,0")
+            I("B22B000%X" % BASES[k], "SSKE R0,R%d        page %X: reference/change off" % (BASES[k], WORK + 0x1000 * k))
+        ss(op, a1, n, a2)
+        if r.random() < .1:
+            I(rre(0x21, 3, 4), "CLGR R3,R4        (cc dead)")
+        if len(tallies) < 250 and r.random() < .6:
+            tally("%s %d %X,%X" % (NAMES[op], n, a1, a2))
+
 # --- setup
 I(ril(3, 1, PASSES), "LGFI R3,%d     passes" % PASSES)
 I(ri(14, 9, 0), "LGHI R14,0        checksum")
@@ -199,9 +262,16 @@ for k in (4, 5, 6, 7):
     I(ril(BASES[k], 1, WORK + 0x1000 * k), "LGFI R%d,X'%X'   (bases until the next MVCL)" % (BASES[k], WORK + 0x1000 * k))
 I(ri(0, 9, 0), "LGHI R0,0")
 I("B22B000B", "SSKE R0,R11       page %X: key 0, reference/change off" % (WORK + 0x3000))
-cases()
-I("B229000B", "ISKE R0,R11       its key now (R/C set by the cases)")
-I(rre(0x0A, 14, 0), "ALGR R14,R0")
+if FUZZ is None:
+    cases()
+    I("B229000B", "ISKE R0,R11       its key now (R/C set by the cases)")
+    I(rre(0x0A, 14, 0), "ALGR R14,R0")
+else:
+    fuzz_cases(FUZZ)
+    for k in range(WLEN // 0x1000):
+        I("B229000%X" % BASES[k], "ISKE R0,R%d        key of page %X" % (BASES[k], WORK + 0x1000 * k))
+        I(rsy(0x1C, 14, 14, 0, 3), "RLLG R14,R14,3")
+        I(rre(0x0A, 14, 0), "ALGR R14,R0")
 # The handler of an MVC / XC whose operand 1 crosses into the invalid page
 # makes the TLB entry of the first page (WRITE_SKP: reference/change not
 # set) and then takes the exception before its key update: the next MVC /
@@ -247,9 +317,12 @@ def rcmds(base, hexs):
     return ["r    %X=%s" % (base + i // 2, hexs[i:i+64]) for i in range(0, len(hexs), 64)]
 
 ptes = "".join("%016X" % ((k << 12) | (0x400 if k == BAD >> 12 else 0)) for k in range(0x30))
-lines = ["*Testcase hjit_inline7: inline MVC, CLC, XC (JIT stage 10)",
+TITLE = ("hjit_inline7: inline MVC, CLC, XC (JIT stage 10)" if FUZZ is None else
+         "hjit_fuzz_ss: random MVC, CLC, XC, seed %d (JIT stage 10)" % FUZZ)
+lines = ["*Testcase " + TITLE,
 "#",
-"# Generated by hjit_inline7_gen.py. %d passes; each resets the work area" % PASSES,
+"# Generated by hjit_inline7_gen.py%s. %d passes; each resets the work area" % (
+    "" if FUZZ is None else " --fuzz %d" % FUZZ, PASSES),
 "# %X-%X from %X (MVCL), runs MVC/CLC/XC cases (lengths 1-256," % (WORK, WORK + WLEN - 1, PRIS),
 "# overlaps, same address, page crossing, invalid page %X, an MVC into" % BAD,
 "# its own block's code, dead cc), tallies each cc at %X + 16*n and" % TALLY,
@@ -285,7 +358,7 @@ lines += ["r    800=E30001580004A70B0006E30001580024A7F9000043F0015288F00004B908
           "runtest 60.0"]
 checks = [("gpr", None)] + [("r %X.10" % (TALLY + 16 * n), "cc 0-3 of " + w) for n, w in enumerate(tallies)]
 lines.append("*Compare")
-ref = open(sys.argv[1]).read() if len(sys.argv) > 1 else None
+ref = open(args[0]).read() if args else None
 for cmd, what in checks:
     lines.append(cmd)
     if not ref:
