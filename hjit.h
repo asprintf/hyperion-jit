@@ -103,6 +103,12 @@ typedef struct HJIT_LAYOUT
     size_t  off_psw_ia;     /* psw.ia.D (U64)                        */
     size_t  off_brktrace;   /* byte holding 'breakortrace' ...       */
     uint8_t brktrace_mask;  /* ... and its mask                      */
+
+    /* Stage 8 (BRAS/BRASL/BASR link, BASR branch trace)             */
+    size_t  off_amode;      /* byte holding psw 'amode' bit ...      */
+    uint8_t amode_mask;     /* ... and its mask                      */
+    size_t  off_cr12;       /* CR_G(12) (U64)                        */
+    uint64_t cr12_brtrace;  /* CR12_BRTRACE                          */
 }
 HJIT_LAYOUT;
 
@@ -201,10 +207,23 @@ enum
     HJIT_OP_STFH, HJIT_OP_LFH,
     /* RIE-f EC51/54/55/56/57/59/5D: all operands from 'bytes'       */
     HJIT_OP_RXSBG,
+
+    /* Stage 8: compare-and-branch, calls and register branches.     */
+    /* RIE-b EC76/64/77/65: r1, r2 in x2, m3 in b2, disp = 2*ri4     */
+    HJIT_OP_CRJ,  HJIT_OP_CGRJ,  HJIT_OP_CLRJ,  HJIT_OP_CLGRJ,
+    /* RIE-c EC7E/7C/7F/7D: r1, m3 in b2, imm = i2 (sign-extended    */
+    /* for CIJ/CGIJ, zero-extended for CLIJ/CLGIJ), disp = 2*ri4     */
+    HJIT_OP_CIJ,  HJIT_OP_CGIJ,  HJIT_OP_CLIJ,  HJIT_OP_CLGIJ,
+    HJIT_OP_BRAS,           /* A7x5  BRAS  r1,ri2  (disp = 2*ri2)    */
+    HJIT_OP_BRASL,          /* C0x5  BRASL r1,ri2  (as BRCL's disp)  */
+    HJIT_OP_BASR,           /* 0D    BASR  r1,r2   (r2 in x2, != 0)  */
+    HJIT_OP_BCR,            /* 07    BCR   m1,r2   (m1 in r1, both   */
+                            /*       != 0; r2 in x2)                 */
     HJIT_OP_COUNT
 };
 #define HJIT_MAX_OPS  128       /* stats.inline_slow_op size        */
-#define HJIT_OP_IS_BRANCH( op )  ((op) >= HJIT_OP_BRC && (op) <= HJIT_OP_BRCL)
+#define HJIT_OP_IS_BRANCH( op )  (((op) >= HJIT_OP_BRC && (op) <= HJIT_OP_BRCL) \
+                               || ((op) >= HJIT_OP_CRJ && (op) <= HJIT_OP_BCR))
 
 typedef struct HJIT_INLINE
 {

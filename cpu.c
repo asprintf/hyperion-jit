@@ -142,6 +142,8 @@
           layout.off_progmask    = offsetof( REGS, psw.progmask );
           layout.fo_mask         = BIT( PSW_FOBIT );
           layout.off_psw_ia      = offsetof( REGS, psw.IA_G );
+          layout.off_cr12        = offsetof( REGS, CR_G( 12 ));
+          layout.cr12_brtrace    = Z_CR12_BRTRACE;
           static_assert( sizeof( ((REGS*)0)->psw.IA_G ) == 8, "IA" );
           static_assert( INVALID_AIE == NULL, "aie" );
 
@@ -166,6 +168,7 @@
               HJIT_FIND_BIT( execflag,    off_execflag, execflag_mask );
               HJIT_FIND_BIT( psw.amode64, off_amode64,  amode64_mask  );
               HJIT_FIND_BIT( breakortrace, off_brktrace, brktrace_mask );
+              HJIT_FIND_BIT( psw.amode,   off_amode,    amode_mask    );
               free( t );
           }
           #undef HJIT_FIND_BIT
@@ -174,6 +177,7 @@
                           && layout.permode_mask
                           && layout.execflag_mask
                           && layout.amode64_mask
+                          && layout.amode_mask
                           && !(inl && inl[0] == '0');
       }
 
@@ -2091,8 +2095,9 @@ static inline bool ARCH_DEP( hjit_ends_block )( const BYTE* ip )
     case 0x07:  return (ip[1] & 0xF0) == 0xF0 && (ip[1] & 0x0F);  /* BCR 15,r */
     case 0x47:  return (ip[1] & 0xF0) == 0xF0;                    /* BC 15    */
     case 0x0A:  return true;                                      /* SVC      */
-    case 0xA7:  return ip[1] == 0xF4;                             /* BRC 15   */
-    case 0xC0:  return ip[1] == 0xF4;                             /* BRCL 15  */
+    case 0x0D:  return (ip[1] & 0x0F) != 0;                       /* BASR     */
+    case 0xA7:  return ip[1] == 0xF4 || (ip[1] & 0x0F) == 0x5;    /* BRC 15, BRAS */
+    case 0xC0:  return ip[1] == 0xF4 || (ip[1] & 0x0F) == 0x5;    /* BRCL 15, BRASL */
     default:    return false;
     }
 }
@@ -2177,6 +2182,16 @@ static inline void ARCH_DEP( hjit_decode_inline )( const BYTE* ip,
     case 0x17:  in->op = HJIT_OP_XR;   return;
     case 0x1E:  in->op = HJIT_OP_ALR;  return;
     case 0x1F:  in->op = HJIT_OP_SLR;  return;
+    /* Stage 8: register branches (BCR r2 = 0: serialization, BASR  */
+    /* r2 = 0: no branch: both stay with the handler)               */
+    case 0x07:
+        if (in->r1 && in->x2 && f == ARCH_DEP( branch_on_condition_register ))
+            in->op = HJIT_OP_BCR;
+        return;
+    case 0x0D:
+        if (in->x2 && f == ARCH_DEP( branch_and_save_register ))
+            in->op = HJIT_OP_BASR;
+        return;
 
     /* RRE: B9 op .. r1r2 (stage 7: only with their own handler) */
     case 0xB9:
@@ -2217,6 +2232,37 @@ static inline void ARCH_DEP( hjit_decode_inline )( const BYTE* ip,
         case 0x54: if (f == ARCH_DEP( rotate_then_and_selected_bits_long_reg          )) in->op = HJIT_OP_RXSBG; break;
         case 0x56: if (f == ARCH_DEP( rotate_then_or_selected_bits_long_reg           )) in->op = HJIT_OP_RXSBG; break;
         case 0x57: if (f == ARCH_DEP( rotate_then_exclusive_or_selected_bits_long_reg )) in->op = HJIT_OP_RXSBG; break;
+
+        /* Stage 8 RIE-b: r1 r2 ri4 m3; RIE-c: r1 m3 ri4 i2 */
+        #define HJIT_EC( o, fn, OP )  case o: if (f == ARCH_DEP( fn )) in->op = OP; break;
+        HJIT_EC( 0x76, compare_and_branch_relative_register,                 HJIT_OP_CRJ   )
+        HJIT_EC( 0x64, compare_and_branch_relative_long_register,            HJIT_OP_CGRJ  )
+        HJIT_EC( 0x77, compare_logical_and_branch_relative_register,         HJIT_OP_CLRJ  )
+        HJIT_EC( 0x65, compare_logical_and_branch_relative_long_register,    HJIT_OP_CLGRJ )
+        HJIT_EC( 0x7E, compare_immediate_and_branch_relative,                HJIT_OP_CIJ   )
+        HJIT_EC( 0x7C, compare_immediate_and_branch_relative_long,           HJIT_OP_CGIJ  )
+        HJIT_EC( 0x7F, compare_logical_immediate_and_branch_relative,        HJIT_OP_CLIJ  )
+        HJIT_EC( 0x7D, compare_logical_immediate_and_branch_relative_long,   HJIT_OP_CLGIJ )
+        #undef HJIT_EC
+        }
+        switch (in->op)
+        {
+        case HJIT_OP_CRJ:  case HJIT_OP_CGRJ:  case HJIT_OP_CLRJ:  case HJIT_OP_CLGRJ:
+            in->b2   = ip[4] >> 4;                      /* m3 */
+            in->disp = 2 * (S16) fetch_hw( ip + 2 );
+            break;
+        case HJIT_OP_CIJ:  case HJIT_OP_CGIJ:
+            in->b2   = ip[1] & 0x0F;                    /* m3 */
+            in->x2   = 0;
+            in->imm  = (S8) ip[4];
+            in->disp = 2 * (S16) fetch_hw( ip + 2 );
+            break;
+        case HJIT_OP_CLIJ: case HJIT_OP_CLGIJ:
+            in->b2   = ip[1] & 0x0F;                    /* m3 */
+            in->x2   = 0;
+            in->imm  = ip[4];
+            in->disp = 2 * (S16) fetch_hw( ip + 2 );
+            break;
         }
         return;
 
@@ -2227,6 +2273,7 @@ static inline void ARCH_DEP( hjit_decode_inline )( const BYTE* ip,
         switch (ip[1] & 0x0F)
         {
         case 0x4: in->op = HJIT_OP_BRC;   return;
+        case 0x5: if (f == ARCH_DEP( branch_relative_and_save )) in->op = HJIT_OP_BRAS; return;
         case 0x6: in->op = HJIT_OP_BRCT;  return;
         case 0x7: in->op = HJIT_OP_BRCTG; return;
         case 0x8: in->op = HJIT_OP_LHI;   return;
@@ -2238,9 +2285,10 @@ static inline void ARCH_DEP( hjit_decode_inline )( const BYTE* ip,
 
     /* RIL: C0 m1 4 ri2 */
     case 0xC0:
-        if ((ip[1] & 0x0F) == 0x4)
+        if ((ip[1] & 0x0F) == 0x4
+         || ((ip[1] & 0x0F) == 0x5 && f == ARCH_DEP( branch_relative_and_save_long )))
         {
-            in->op   = HJIT_OP_BRCL;
+            in->op   = ((ip[1] & 0x0F) == 0x4) ? HJIT_OP_BRCL : HJIT_OP_BRASL;
             /* Byte offset; 4096 (never in-page): too far for int32 */
             {
                 S64 d = 2 * (S64)(S32) fetch_fw( ip + 2 );

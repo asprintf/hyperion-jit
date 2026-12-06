@@ -1495,20 +1495,25 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
     /*   Else (also below 4K: instfetch uses 2K pages there):         */
     /*   psw.IA = target, aie = INVALID_AIE, as the handler, and back */
     /*   to the interpreter, whose instfetch does the rest.           */
-    auto emit_far_taken = [&]( int k, int32_t disp )
+    auto Q = [&]( size_t o ) { return x86::qword_ptr( REGS, (int32_t) o ); };
+    /* BEAR = (aiv + (ip - aip)) & amask, psw.ilc = ilc (SET_BEAR_REG */
+    /* with ip = the branch; aip == this page). Clobbers rax.         */
+    auto emit_bear = [&]( int k )
     {
-        Label noinst = a.new_label();
         const int32_t po = (int32_t)( (uintptr_t) ips[k] - page );
-        auto Q = [&]( size_t o ) { return x86::qword_ptr( REGS, (int32_t) o ); };
-        a.mov ( NEXT, Q( L.off_aiv ));
-        a.add ( NEXT, po + disp );
-        a.and_( NEXT, Q( L.off_amask ));
         a.mov ( x86::rax, Q( L.off_aiv ));
         if (po)
             a.add( x86::rax, po );
         a.and_( x86::rax, Q( L.off_amask ));
         a.mov ( Q( L.off_bear ), x86::rax );
         a.mov ( x86::byte_ptr( REGS, (int32_t) L.off_ilc ), ilc[k] );
+    };
+    /* The rest of a taken branch k to NEXT (masked, BEAR set) in    */
+    /* another page (see above); odd: NEXT may be odd (register      */
+    /* branches: instfetch then raises the specification exception)  */
+    auto emit_far_next = [&]( int k, bool odd )
+    {
+        Label noinst = a.new_label();
         if (L.brktrace_mask)
         {
             a.test( x86::byte_ptr( REGS, (int32_t) L.off_brktrace ), Imm( L.brktrace_mask ));
@@ -1520,6 +1525,11 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
         a.jnz ( noinst );
         a.cmp ( NEXT, 0x1000 );
         a.jb  ( noinst );
+        if (odd)
+        {
+            a.test( NEXT.r8(), 1 );
+            a.jnz ( noinst );
+        }
         a.mov ( x86::rax, NEXT );
         emit_tlb( a, L, 5 - 1, false, noinst );
         a.mov ( Q( L.off_ip ), x86::rax );
@@ -1539,6 +1549,41 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
         a.inc ( x86::qword_ptr( CTX, CTXOFF( stats.far_slow ))) ;
         a.lea ( x86::eax, x86::ptr( DONE.r64(), k + 1 ));
         a.ret ();
+    };
+    auto emit_far_taken = [&]( int k, int32_t disp )
+    {
+        const int32_t po = (int32_t)( (uintptr_t) ips[k] - page );
+        a.mov ( NEXT, Q( L.off_aiv ));
+        a.add ( NEXT, po + disp );
+        a.and_( NEXT, Q( L.off_amask ));
+        emit_bear( k );
+        emit_far_next( k, false );
+    };
+    /* BRAS/BRASL/BASR link: the address after instruction k, as     */
+    /* PSW_IA64 / 0x80000000 | PSW_IA31 / PSW_IA24 per amode.         */
+    /* Clobbers rax.                                                 */
+    auto emit_link = [&]( int k, int r1 )
+    {
+        Label l32 = a.new_label(), l24 = a.new_label(), done = a.new_label();
+        const int32_t po = (int32_t)( (uintptr_t) ips[k] - page );
+        auto GRL = x86::dword_ptr( REGS, (int32_t)( L.off_gr_l + 8 * r1 ));
+        auto GRG = x86::qword_ptr( REGS, (int32_t)( L.off_gr   + 8 * r1 ));
+        a.mov ( x86::rax, Q( L.off_aiv ));
+        a.add ( x86::rax, po + ilc[k] );
+        a.test( x86::byte_ptr( REGS, (int32_t) L.off_amode64 ), Imm( L.amode64_mask ));
+        a.jz  ( l32 );
+        a.mov ( GRG, x86::rax );
+        a.jmp ( done );
+        a.bind( l32 );
+        a.test( x86::byte_ptr( REGS, (int32_t) L.off_amode ), Imm( L.amode_mask ));
+        a.jz  ( l24 );
+        a.or_ ( x86::eax, Imm( (int32_t) 0x80000000 ));
+        a.mov ( GRL, x86::eax );
+        a.jmp ( done );
+        a.bind( l24 );
+        a.and_( x86::eax, 0x00FFFFFF );
+        a.mov ( GRL, x86::eax );
+        a.bind( done );
     };
 
     for (int k = 0; k < n; k++)
@@ -1649,6 +1694,9 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
 
         case HJIT_OP_BRC:   case HJIT_OP_BRCL:
         case HJIT_OP_BRCT:  case HJIT_OP_BRCTG:
+        case HJIT_OP_CRJ:   case HJIT_OP_CGRJ:  case HJIT_OP_CLRJ:  case HJIT_OP_CLGRJ:
+        case HJIT_OP_CIJ:   case HJIT_OP_CGIJ:  case HJIT_OP_CLIJ:  case HJIT_OP_CLGIJ:
+        case HJIT_OP_BRAS:  case HJIT_OP_BRASL:
         {
             /* Mirrors SuccessfulRelativeBranch: a target in this page */
             /* (below aie) is taken directly; with aip == this page,  */
@@ -1684,6 +1732,57 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
                 {
                     a.jnz( taken );
                     if (in.op == HJIT_OP_BRCT) a.mov( GRL, c ); else a.mov( GRG, c );
+                    never = true;
+                }
+            }
+            else if (in.op == HJIT_OP_BRAS || in.op == HJIT_OP_BRASL)
+            {
+                /* Link, then always taken (the handler does both)   */
+                if (fast || far)
+                {
+                    emit_link( k, in.r1 );
+                    always = true;
+                }
+                else
+                {
+                    a.jmp( SLOW( k ));
+                    never = true;
+                }
+            }
+            else if (in.op >= HJIT_OP_CRJ && in.op <= HJIT_OP_CLGIJ)
+            {
+                /* Compare (psw.cc unchanged), taken if m3 & (8 >> c) */
+                /* with c = 0 equal, 1 low, 2 high (never 3)          */
+                const bool g   = in.op == HJIT_OP_CGRJ || in.op == HJIT_OP_CLGRJ
+                              || in.op == HJIT_OP_CGIJ || in.op == HJIT_OP_CLGIJ;
+                const bool sgn = in.op == HJIT_OP_CRJ  || in.op == HJIT_OP_CGRJ
+                              || in.op == HJIT_OP_CIJ  || in.op == HJIT_OP_CGIJ;
+                if (in.op <= HJIT_OP_CLGRJ)
+                {
+                    auto R2L = x86::dword_ptr( REGS, (int32_t)( L.off_gr_l + 8 * in.x2 ));
+                    auto R2G = x86::qword_ptr( REGS, (int32_t)( L.off_gr   + 8 * in.x2 ));
+                    if (g) { a.mov( x86::rax, GRG ); a.cmp( x86::rax, R2G ); }
+                    else   { a.mov( x86::eax, GRL ); a.cmp( x86::eax, R2L ); }
+                }
+                else
+                {
+                    if (g) a.cmp( GRG, Imm( in.imm ));
+                    else   a.cmp( GRL, Imm( in.imm ));
+                }
+                switch (in.b2 & 0xE)
+                {
+                case 0x0: never  = true; break;
+                case 0xE: always = true; break;
+                case 0x8: a.je( taken ); break;
+                case 0x6: a.jne( taken ); break;
+                case 0x4: if (sgn) a.jl ( taken ); else a.jb ( taken ); break;
+                case 0x2: if (sgn) a.jg ( taken ); else a.ja ( taken ); break;
+                case 0xC: if (sgn) a.jle( taken ); else a.jbe( taken ); break;
+                case 0xA: if (sgn) a.jge( taken ); else a.jae( taken ); break;
+                }
+                if (always && !fast && !far)
+                {
+                    a.jmp( SLOW( k ));
                     never = true;
                 }
             }
@@ -1761,6 +1860,75 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
                     cold.push_back( [&a, t, emit_taken]() { a.bind( t ); emit_taken(); } );
                 }
             }
+            break;
+        }
+
+        case HJIT_OP_BASR:  case HJIT_OP_BCR:
+        {
+            /* Mirrors BASR / BCR + SuccessfulBranch: target GR(r2)  */
+            /* (read before the link: r1 may be r2) & amask; same    */
+            /* page (and even): ip = aip + (target - aiv), then the  */
+            /* block lookup; other page: as a far relative branch;   */
+            /* PER/execflag known off. BASR with branch tracing on   */
+            /* (CR12): the handler.                                  */
+            if (!glue_lookup)
+            {
+                a.jmp( SLOW( k ));
+                break;
+            }
+            Label taken  = a.new_label();
+            bool  always = true;
+            if (in.op == HJIT_OP_BCR)
+            {
+                unsigned set = 0;
+                for (int cc = 0; cc < 4; cc++)
+                    if (in.r1 & (8 >> cc))
+                        set |= 1u << cc;
+                if (set != 0xF)
+                {
+                    always = false;
+                    a.movzx( x86::eax, x86::byte_ptr( REGS, (int32_t) L.off_cc ));
+                    a.mov  ( x86::ecx, set );
+                    a.bt   ( x86::ecx, x86::eax );
+                    a.jc   ( taken );
+                }
+            }
+            auto emit_reg_taken = [&, k]()
+            {
+                const HJIT_INLINE& ib = inl[k];
+                if (ib.op == HJIT_OP_BASR)
+                {
+                    a.mov ( x86::rax, Imm( L.cr12_brtrace ));
+                    a.test( Q( L.off_cr12 ), x86::rax );
+                    a.jnz ( SLOW( k ));
+                }
+                a.mov( NEXT, x86::qword_ptr( REGS, (int32_t)( L.off_gr + 8 * ib.x2 )));
+                if (ib.op == HJIT_OP_BASR)
+                    emit_link( k, ib.r1 );
+                a.and_( NEXT, Q( L.off_amask ));
+                emit_bear( k );
+                Label other = a.new_label();
+                a.mov ( x86::rax, NEXT );
+                a.and_( x86::rax, Imm( -4095 ));        /* page | 1 */
+                a.cmp ( x86::rax, Q( L.off_aiv ));
+                a.jne ( other );
+                a.mov ( x86::rax, NEXT );
+                a.sub ( x86::rax, Q( L.off_aiv ));
+                a.mov ( x86::rcx, Imm( (uint64_t) page ));
+                a.add ( x86::rax, x86::rcx );
+                a.mov ( Q( L.off_ip ), x86::rax );
+                a.add ( DONE, k + 1 );
+                a.jmp ( Imm( (uint64_t)(uintptr_t) glue_lookup ));
+                a.bind( other );
+                emit_far_next( k, true );
+            };
+            if (always)
+            {
+                emit_reg_taken();
+                ends_taken = (k == n - 1);
+            }
+            else
+                cold.push_back( [&a, taken, emit_reg_taken]() { a.bind( taken ); emit_reg_taken(); } );
             break;
         }
 
