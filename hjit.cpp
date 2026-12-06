@@ -514,14 +514,17 @@ void emit_mem_op( x86::Assembler& a, const HJIT_LAYOUT& L,
 /*   AND/OR/XOR cc = result != 0     CMPS/CMPL  cc 0 =, 1 <, 2 >      */
 /*   LOAD       no cc   LTEST  cc = sign   MUL  MSGR: low 64 bits, no */
 /*              cc     STORE/STOREH  GR_L/GR_H to storage            */
-/*   LOADH      storage to GR_H                                       */
+/*   LOADH      storage to GR_H     STOREI  imm to storage (opw bytes)*/
 /* w = width of the r1 operation (32: GR_L, 64: GR_G); opw = operand  */
-/* bytes; ext: 4-byte operand into a 64-bit op, sign (S) or zero (Z). */
+/* bytes; ext: a narrower operand extended, sign (S) or zero (Z); T:  */
+/* 4 bytes & 0x7FFFFFFF (LLGT). imm: the operand is in.imm (stage 11; */
+/* 64-bit ops extend it per ext).                                    */
 /*-------------------------------------------------------------------*/
 enum AluKind { K_NONE, K_LOAD, K_LTEST, K_ADDS, K_SUBS, K_ADDL, K_SUBL, K_ADC, K_SBB,
-               K_AND, K_OR, K_XOR, K_CMPS, K_CMPL, K_MUL, K_STORE, K_STOREH, K_LOADH };
-enum AluExt  { E_NO, E_S, E_Z };
-struct Alu { AluKind kind; int w; bool mem; int opw; AluExt ext; };
+               K_AND, K_OR, K_XOR, K_CMPS, K_CMPL, K_MUL, K_STORE, K_STOREH, K_LOADH,
+               K_STOREI };
+enum AluExt  { E_NO, E_S, E_Z, E_T };
+struct Alu { AluKind kind; int w; bool mem; int opw; AluExt ext; bool imm; };
 
 Alu alu_info( int op )
 {
@@ -582,6 +585,59 @@ Alu alu_info( int op )
     /* RXY, high word */
     case HJIT_OP_STFH:  return { K_STOREH, 32, true, 4, E_NO };
     case HJIT_OP_LFH:   return { K_LOADH,  32, true, 4, E_NO };
+
+    /* Stage 11: immediates */
+    case HJIT_OP_AGHI:  return { K_ADDS,  64, false, 4, E_S,  true };
+    case HJIT_OP_CGHI:  return { K_CMPS,  64, false, 4, E_S,  true };
+    case HJIT_OP_MHI:   return { K_MUL,   32, false, 4, E_NO, true };
+    case HJIT_OP_MGHI:  return { K_MUL,   64, false, 4, E_S,  true };
+    case HJIT_OP_LGFI:  return { K_LOAD,  64, false, 4, E_S,  true };
+    case HJIT_OP_LLILF: return { K_LOAD,  64, false, 4, E_Z,  true };
+    case HJIT_OP_IILF:  return { K_LOAD,  32, false, 4, E_NO, true };
+    case HJIT_OP_IIHF:  return { K_LOADH, 32, false, 4, E_NO, true };
+    case HJIT_OP_NILF:  return { K_AND,   32, false, 4, E_NO, true };
+    case HJIT_OP_OILF:  return { K_OR,    32, false, 4, E_NO, true };
+    case HJIT_OP_XILF:  return { K_XOR,   32, false, 4, E_NO, true };
+    case HJIT_OP_AFI:   return { K_ADDS,  32, false, 4, E_NO, true };
+    case HJIT_OP_AGFI:  return { K_ADDS,  64, false, 4, E_S,  true };
+    case HJIT_OP_ALFI:  return { K_ADDL,  32, false, 4, E_NO, true };
+    case HJIT_OP_ALGFI: return { K_ADDL,  64, false, 4, E_Z,  true };
+    case HJIT_OP_SLFI:  return { K_SUBL,  32, false, 4, E_NO, true };
+    case HJIT_OP_SLGFI: return { K_SUBL,  64, false, 4, E_Z,  true };
+    case HJIT_OP_CFI:   return { K_CMPS,  32, false, 4, E_NO, true };
+    case HJIT_OP_CGFI:  return { K_CMPS,  64, false, 4, E_S,  true };
+    case HJIT_OP_CLFI:  return { K_CMPL,  32, false, 4, E_NO, true };
+    case HJIT_OP_CLGFI: return { K_CMPL,  64, false, 4, E_Z,  true };
+    case HJIT_OP_MSFI:  return { K_MUL,   32, false, 4, E_NO, true };
+    case HJIT_OP_MSGFI: return { K_MUL,   64, false, 4, E_S,  true };
+    /* Stage 11: RRE */
+    case HJIT_OP_ALCR:  return { K_ADC,   32, false, 4, E_NO };
+    case HJIT_OP_SLBR:  return { K_SBB,   32, false, 4, E_NO };
+    case HJIT_OP_LLGTR: return { K_LOAD,  64, false, 4, E_T  };
+    case HJIT_OP_LLGCR: return { K_LOAD,  64, false, 1, E_Z  };
+    case HJIT_OP_LLGHR: return { K_LOAD,  64, false, 2, E_Z  };
+    case HJIT_OP_LLCR:  return { K_LOAD,  32, false, 1, E_Z  };
+    case HJIT_OP_LLHR:  return { K_LOAD,  32, false, 2, E_Z  };
+    case HJIT_OP_LGBR:  return { K_LOAD,  64, false, 1, E_S  };
+    case HJIT_OP_LGHR:  return { K_LOAD,  64, false, 2, E_S  };
+    case HJIT_OP_LBR:   return { K_LOAD,  32, false, 1, E_S  };
+    case HJIT_OP_LHR:   return { K_LOAD,  32, false, 2, E_S  };
+    /* Stage 11: RX / RXY */
+    case HJIT_OP_AL:    return { K_ADDL,  32, true,  4, E_NO };
+    case HJIT_OP_SL:    return { K_SUBL,  32, true,  4, E_NO };
+    case HJIT_OP_LLGT:  return { K_LOAD,  64, true,  4, E_T  };
+    case HJIT_OP_LLGC:  return { K_LOAD,  64, true,  1, E_Z  };
+    case HJIT_OP_LLGH:  return { K_LOAD,  64, true,  2, E_Z  };
+    case HJIT_OP_LLC:   return { K_LOAD,  32, true,  1, E_Z  };
+    case HJIT_OP_LLH:   return { K_LOAD,  32, true,  2, E_Z  };
+    case HJIT_OP_LGB:   return { K_LOAD,  64, true,  1, E_S  };
+    case HJIT_OP_LGH:   return { K_LOAD,  64, true,  2, E_S  };
+    case HJIT_OP_LB:    return { K_LOAD,  32, true,  1, E_S  };
+    case HJIT_OP_LHY:   return { K_LOAD,  32, true,  2, E_S  };
+    /* Stage 11: SIL store immediate */
+    case HJIT_OP_MVHHI: return { K_STOREI, 0, true,  2, E_NO, true };
+    case HJIT_OP_MVHI:  return { K_STOREI, 0, true,  4, E_NO, true };
+    case HJIT_OP_MVGHI: return { K_STOREI, 0, true,  8, E_NO, true };
     default:            return { K_NONE,   0, false, 0, E_NO };
     }
 }
@@ -613,25 +669,78 @@ void emit_alu( x86::Assembler& a, const HJIT_LAYOUT& L, const HJIT_INLINE& in,
         a.mov  ( x86::dword_ptr( x86::rax ), x86::ecx );
         return;
     }
+    /* Stage 11 MVHHI / MVHI / MVGHI: the sign-extended i2, big-endian */
+    if (u.kind == K_STOREI)
+    {
+        const uint64_t v = (uint64_t)(int64_t) in.imm;
+        if (u.opw == 2)
+            a.mov( x86::word_ptr( x86::rax ), Imm( (int16_t) __builtin_bswap16( (uint16_t) v )));
+        else if (u.opw == 4)
+            a.mov( x86::dword_ptr( x86::rax ), Imm( (int32_t) __builtin_bswap32( (uint32_t) v )));
+        else
+        {
+            a.mov( x86::rcx, Imm( (int64_t) __builtin_bswap64( v )));
+            a.mov( x86::qword_ptr( x86::rax ), x86::rcx );
+        }
+        return;
+    }
 
     /* Second operand into C (sign/zero-extended as needed) */
-    if (u.mem)
+    if (u.imm)
+    {
+        if (g && u.ext == E_Z)          a.mov( x86::ecx, Imm( (uint32_t) in.imm ));
+        else if (g)                     a.mov( x86::rcx, Imm( (int64_t)  in.imm ));
+        else                            a.mov( x86::ecx, Imm( (uint32_t) in.imm ));
+    }
+    else if (u.mem)
     {
         if (u.opw == 8) { a.mov( x86::rcx, x86::qword_ptr( x86::rax )); a.bswap( x86::rcx ); }
+        else if (u.opw == 1)
+        {
+            if (u.ext == E_S) a.movsx( C, x86::byte_ptr( x86::rax ));
+            else              a.movzx( x86::ecx, x86::byte_ptr( x86::rax ));
+        }
+        else if (u.opw == 2)
+        {
+            a.movzx( x86::ecx, x86::word_ptr( x86::rax ));
+            a.rol  ( x86::cx, 8 );                     /* (bits 16+ stay 0) */
+            if (u.ext == E_S)
+                a.movsx( C, x86::cx );
+        }
         else
         {
             a.mov  ( x86::ecx, x86::dword_ptr( x86::rax ));
             a.bswap( x86::ecx );                       /* (zero-extends) */
             if (g && u.ext == E_S)
                 a.movsxd( x86::rcx, x86::ecx );
+            else if (u.ext == E_T)
+                a.and_( x86::ecx, 0x7FFFFFFF );
         }
     }
     else
     {
         const int r2 = in.x2;
+        /* (little-endian host: GR_L's low byte/halfword first) */
+        auto GRB = x86::byte_ptr( REGS, (int32_t)( L.off_gr_l + 8 * GRREC( r2 ) ));
+        auto GRW = x86::word_ptr( REGS, (int32_t)( L.off_gr_l + 8 * GRREC( r2 ) ));
         if      (u.opw == 8)            a.mov   ( x86::rcx, GRG( r2 ));
+        else if (u.opw == 1)
+        {
+            if (u.ext == E_S) a.movsx( C, GRB );
+            else              a.movzx( x86::ecx, GRB );
+        }
+        else if (u.opw == 2)
+        {
+            if (u.ext == E_S) a.movsx( C, GRW );
+            else              a.movzx( x86::ecx, GRW );
+        }
         else if (g && u.ext == E_S)     a.movsxd( x86::rcx, GRL( r2 ));
-        else                            a.mov   ( x86::ecx, GRL( r2 ));   /* (zero-extends) */
+        else
+        {
+            a.mov( x86::ecx, GRL( r2 ));               /* (zero-extends) */
+            if (u.ext == E_T)
+                a.and_( x86::ecx, 0x7FFFFFFF );
+        }
     }
 
     /* cc = (al << 1) | cl, al/cl from setcc right after the op */
@@ -743,7 +852,27 @@ void emit_alu( x86::Assembler& a, const HJIT_LAYOUT& L, const HJIT_INLINE& in,
 void emit_shift( x86::Assembler& a, const HJIT_LAYOUT& L, const HJIT_INLINE& in )
 {
     auto GRG = [&]( int r ) { return x86::qword_ptr( REGS, (int32_t)( L.off_gr + 8 * GRREC( r ) )); };
+    auto GRL = [&]( int r ) { return x86::dword_ptr( REGS, (int32_t)( L.off_gr_l + 8 * GRREC( r ) )); };
     const int r1 = in.r1, r3 = in.imm;
+    if (in.op == HJIT_OP_SLL || in.op == HJIT_OP_SRL)
+    {   /* Stage 11 SLL SRL SLLK SRLK (general2.c, general3.c): GR_L(r1) */
+        /* = n > 31 ? 0 : GR_L(src) shifted by n = (d2 + GR(b2)) & 63:  */
+        /* a 64-bit shift of the zero-extended source does just that   */
+        a.mov( x86::edx, GRL( r3 ));                /* (zero-extends) */
+        const bool left = in.op == HJIT_OP_SLL;
+        if (in.b2)
+        {
+            a.mov( x86::rcx, GRG( in.b2 ));
+            a.add( x86::rcx, Imm( in.disp ));
+            if (left) a.shl( x86::rdx, x86::cl ); else a.shr( x86::rdx, x86::cl );
+        }
+        else if (const int n = in.disp & 63)
+        {
+            if (left) a.shl( x86::rdx, n ); else a.shr( x86::rdx, n );
+        }
+        a.mov( GRL( r1 ), x86::edx );
+        return;
+    }
     a.mov( x86::rdx, GRG( r3 ));
     if (in.b2)
     {
@@ -911,7 +1040,7 @@ void emit_inline_mem( x86::Assembler& a, const HJIT_LAYOUT& L,
         if (u.kind != K_NONE)                   /* C, A ... 4 bytes)   */
         {
             len      = u.opw;
-            is_store = u.kind == K_STORE || u.kind == K_STOREH;
+            is_store = u.kind == K_STORE || u.kind == K_STOREH || u.kind == K_STOREI;
         }
         break;
     }
@@ -1451,6 +1580,7 @@ void emit_inline_reg( x86::Assembler& a, const HJIT_LAYOUT& L,
         break;
     }
     case HJIT_OP_SRLG: case HJIT_OP_SLLG: case HJIT_OP_SRAG:
+    case HJIT_OP_SLL:  case HJIT_OP_SRL:
         emit_shift( a, L, in );
         break;
     case HJIT_OP_RXSBG:
@@ -1841,8 +1971,8 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
     for (int k = 0; k < n; k++)
     {
         is_inl[k] = L.inline_ok && inl && inl[k].op != HJIT_OP_CALL;
-        if (is_inl[k] && HJIT_OP_IS_BRANCH( inl[k].op ))
-            any_branch = true;
+        if (is_inl[k] && (HJIT_OP_IS_BRANCH( inl[k].op ) || inl[k].op == HJIT_OP_LARL))
+            any_branch = true;      /* (LARL: aiv must match too) */
     }
     /* May instruction k store (into this block's own code)? */
     auto may_store = [&]( int k )
@@ -1858,7 +1988,10 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
         case HJIT_OP_MVC: case HJIT_OP_XC:
             return true;
         default:
-            return false;
+        {
+            const AluKind kd = alu_info( inl[k].op ).kind;
+            return kd == K_STORE || kd == K_STOREH || kd == K_STOREI;
+        }
         }
     };
 
@@ -1895,8 +2028,9 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
     auto cc_reads = [&]( int k )
     {
         const int op = inl[k].op;
+        const AluKind kd = alu_info( op ).kind;
         return op == HJIT_OP_BRC || op == HJIT_OP_BRCL || op == HJIT_OP_BCR
-            || op == HJIT_OP_ALCGR || op == HJIT_OP_SLBGR;
+            || op == HJIT_OP_BC  || kd == K_ADC || kd == K_SBB;
     };
     auto cc_writes = [&]( int k )       /* always, when it completes */
     {
@@ -2464,7 +2598,35 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
             break;
         }
 
+        case HJIT_OP_LARL:
+        {
+            /* Stage 11, esame.c: SET_GR_A( r1, PSW_IA_FROM_IP( -6 +  */
+            /* 2*i2 )) = (aiv + (ip - aip) + 2*i2) & amask, GR_G in   */
+            /* amode 64 else GR_L (execflag off; aip == this page as  */
+            /* for branches: any_branch)                              */
+            const int64_t d = (int64_t)( (uintptr_t) ips[k] - page ) + 2 * (int64_t) in.imm;
+            Label l32 = a.new_label(), done = a.new_label();
+            a.mov( x86::rax, Q( L.off_aiv ));
+            if (d >= INT32_MIN && d <= INT32_MAX)
+                a.add( x86::rax, Imm( d ));
+            else
+            {
+                a.mov( x86::rcx, Imm( d ));
+                a.add( x86::rax, x86::rcx );
+            }
+            a.and_( x86::rax, Q( L.off_amask ));
+            a.test( x86::byte_ptr( REGS, (int32_t) L.off_amode64 ), Imm( L.amode64_mask ));
+            a.jz  ( l32 );
+            a.mov ( x86::qword_ptr( REGS, (int32_t)( L.off_gr + 8 * GRREC( in.r1 ) )), x86::rax );
+            a.jmp ( done );
+            a.bind( l32 );
+            a.mov ( x86::dword_ptr( REGS, (int32_t)( L.off_gr_l + 8 * GRREC( in.r1 ) )), x86::eax );
+            a.bind( done );
+            break;
+        }
+
         case HJIT_OP_BASR:  case HJIT_OP_BCR:
+        case HJIT_OP_BALR:  case HJIT_OP_BC:
         {
             /* Mirrors BASR / BCR + SuccessfulBranch: target GR(r2)  */
             /* (read before the link: r1 may be r2) & amask; same    */
@@ -2472,6 +2634,9 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
             /* block lookup; other page: as a far relative branch;   */
             /* PER/execflag known off. BASR with branch tracing on   */
             /* (CR12): the handler.                                  */
+            /* Stage 11: BC as BCR with target d2 + GR(x2) + GR(b2)  */
+            /* (any 47xx handler: the same); BALR as BASR, but its   */
+            /* 24-bit link (ilc, cc, program mask) is the handler's. */
             if (!glue_lookup)
             {
                 a.jmp( SLOW( k ));
@@ -2479,7 +2644,7 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
             }
             Label taken  = a.new_label();
             bool  always = true;
-            if (in.op == HJIT_OP_BCR)
+            if (in.op == HJIT_OP_BCR || in.op == HJIT_OP_BC)
             {
                 unsigned set = 0;
                 for (int cc = 0; cc < 4; cc++)
@@ -2497,14 +2662,31 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
             auto emit_reg_taken = [&, k]()
             {
                 const HJIT_INLINE& ib = inl[k];
-                if (ib.op == HJIT_OP_BASR)
+                const bool link = ib.op == HJIT_OP_BASR || ib.op == HJIT_OP_BALR;
+                if (link)
                 {
                     a.mov ( x86::rax, Imm( L.cr12_brtrace ));
                     a.test( Q( L.off_cr12 ), x86::rax );
                     a.jnz ( SLOW( k ));
                 }
-                a.mov( NEXT, x86::qword_ptr( REGS, (int32_t)( L.off_gr + 8 * GRREC( ib.x2 ) )));
-                if (ib.op == HJIT_OP_BASR)
+                if (ib.op == HJIT_OP_BALR)
+                {
+                    Label ok = a.new_label();
+                    a.test( x86::byte_ptr( REGS, (int32_t) L.off_amode64 ), Imm( L.amode64_mask ));
+                    a.jnz ( ok );
+                    a.test( x86::byte_ptr( REGS, (int32_t) L.off_amode ), Imm( L.amode_mask ));
+                    a.jz  ( SLOW( k ));
+                    a.bind( ok );
+                }
+                if (ib.op == HJIT_OP_BC)
+                {
+                    a.mov( NEXT, Imm( (int64_t) ib.disp ));
+                    if (ib.x2) a.add( NEXT, x86::qword_ptr( REGS, (int32_t)( L.off_gr + 8 * GRREC( ib.x2 ) )));
+                    if (ib.b2) a.add( NEXT, x86::qword_ptr( REGS, (int32_t)( L.off_gr + 8 * GRREC( ib.b2 ) )));
+                }
+                else
+                    a.mov( NEXT, x86::qword_ptr( REGS, (int32_t)( L.off_gr + 8 * GRREC( ib.x2 ) )));
+                if (link)
                     emit_link( k, ib.r1 );
                 a.and_( NEXT, Q( L.off_amask ));
                 emit_bear( k );
@@ -2537,8 +2719,13 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
         cc_skip = false;
         if (prof_on())
         {   /* (BASR/BCR's register target is emitted later, cold) */
-            if (in.op == HJIT_OP_BASR) GRREC( in.r1 ), GRREC( in.x2 );
+            if (in.op == HJIT_OP_BASR || in.op == HJIT_OP_BALR) GRREC( in.r1 ), GRREC( in.x2 );
             if (in.op == HJIT_OP_BCR)  GRREC( in.x2 );
+            if (in.op == HJIT_OP_BC)
+            {
+                if (in.x2) GRREC( in.x2 );
+                if (in.b2) GRREC( in.b2 );
+            }
             blk->pmask[k] = prof_mask & 0xFFFF;
         }
         /* falls through to inst[k+1] */

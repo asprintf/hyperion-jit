@@ -232,11 +232,39 @@ enum
     HJIT_OP_MVC,            /* D2    MVC                             */
     HJIT_OP_CLC,            /* D5    CLC                             */
     HJIT_OP_XC,             /* D7    XC                              */
+
+    /* Stage 11: immediates, 1/2-byte operands, AL/SL, store         */
+    /* immediate, 32-bit logical shifts, LARL, BC and BALR. The      */
+    /* non-base ones are only decoded with their own handler.        */
+    /* RI A7 / RIL C0 C2: r1, imm = i2 (sign-extended)               */
+    HJIT_OP_AGHI,  HJIT_OP_CGHI,  HJIT_OP_MHI,   HJIT_OP_MGHI,
+    HJIT_OP_LGFI,  HJIT_OP_LLILF, HJIT_OP_IILF,  HJIT_OP_IIHF,
+    HJIT_OP_NILF,  HJIT_OP_OILF,  HJIT_OP_XILF,
+    HJIT_OP_AFI,   HJIT_OP_AGFI,  HJIT_OP_ALFI,  HJIT_OP_ALGFI,
+    HJIT_OP_SLFI,  HJIT_OP_SLGFI, HJIT_OP_CFI,   HJIT_OP_CGFI,
+    HJIT_OP_CLFI,  HJIT_OP_CLGFI, HJIT_OP_MSFI,  HJIT_OP_MSGFI,
+    /* RRE B9xx (r2 in x2)                                           */
+    HJIT_OP_ALCR,  HJIT_OP_SLBR,  HJIT_OP_LLGTR,
+    HJIT_OP_LLGCR, HJIT_OP_LLGHR, HJIT_OP_LLCR,  HJIT_OP_LLHR,
+    HJIT_OP_LGBR,  HJIT_OP_LGHR,  HJIT_OP_LBR,   HJIT_OP_LHR,
+    /* RX 5E/5F, RXY E3xx                                            */
+    HJIT_OP_AL,    HJIT_OP_SL,    HJIT_OP_LLGT,
+    HJIT_OP_LLGC,  HJIT_OP_LLGH,  HJIT_OP_LLC,   HJIT_OP_LLH,
+    HJIT_OP_LGB,   HJIT_OP_LGH,   HJIT_OP_LB,    HJIT_OP_LHY,
+    /* SIL E544/E54C/E548 d1(b1),i2: b2 = b1, disp = d1, imm = i2    */
+    HJIT_OP_MVHHI, HJIT_OP_MVHI,  HJIT_OP_MVGHI,
+    /* RS 88/89 r1,d2(b2) and RSY EBDE/EBDF r1,r3,d2(b2): the source */
+    /* register (r1 / r3) in imm, b2, disp; x2 = 0                   */
+    HJIT_OP_SRL,   HJIT_OP_SLL,
+    HJIT_OP_LARL,           /* C0x0  LARL r1,ri2  (imm = ri2)        */
+    HJIT_OP_BC,             /* 47    BC  m1,d2(x2,b2) (m1 in r1 != 0)*/
+    HJIT_OP_BALR,           /* 05    BALR r1,r2   (r2 in x2, != 0)   */
     HJIT_OP_COUNT
 };
-#define HJIT_MAX_OPS  128       /* stats.inline_slow_op size        */
+#define HJIT_MAX_OPS  256       /* stats.inline_slow_op size        */
 #define HJIT_OP_IS_BRANCH( op )  (((op) >= HJIT_OP_BRC && (op) <= HJIT_OP_BRCL) \
-                               || ((op) >= HJIT_OP_CRJ && (op) <= HJIT_OP_BCR))
+                               || ((op) >= HJIT_OP_CRJ && (op) <= HJIT_OP_BCR) \
+                               || (op) == HJIT_OP_BC || (op) == HJIT_OP_BALR)
 
 typedef struct HJIT_INLINE
 {
