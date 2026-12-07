@@ -150,6 +150,12 @@
           static_assert( (STORKEY_REF | STORKEY_CHANGE) == HJIT_SKEY_RC, "skey" );
           static_assert( sizeof( ((REGS*)0)->psw.IA_G ) == 8, "IA" );
           static_assert( INVALID_AIE == NULL, "aie" );
+          layout.off_ar          = offsetof( REGS, ar[0] );
+          layout.off_asc         = offsetof( REGS, psw.asc );
+          layout.asc_armode      = PSW_ACCESS_REGISTER_MODE;
+          static_assert( sizeof( ((REGS*)0)->ar[0] ) == 4, "ar" );
+          static_assert( sizeof( ((REGS*)0)->psw.asc ) == 1, "asc" );
+          static_assert( ALET_PRIMARY == 0 && ALET_SECONDARY == 1, "alet" );
 
           /* Bit-fields: set one in a zeroed REGS, see which byte    */
           /* and bit changed                                         */
@@ -2301,8 +2307,52 @@ static inline void ARCH_DEP( hjit_decode_inline )( const BYTE* ip,
         HJIT_B9( 0x07, load_long_halfword_register,           HJIT_OP_LGHR  )
         HJIT_B9( 0x26, load_byte_register,                    HJIT_OP_LBR   )
         HJIT_B9( 0x27, load_halfword_register,                HJIT_OP_LHR   )
+        /* Stage 12 */
+        HJIT_B9( 0x96, multiply_logical_register,             HJIT_OP_MLR   )
+        HJIT_B9( 0xF2, load_on_condition_register,            HJIT_OP_LOCR  )
+        HJIT_B9( 0xE2, load_on_condition_long_register,       HJIT_OP_LOCGR )
+        HJIT_B9( 0xF8, add_distinct_register,                 HJIT_OP_ARK   )
+        HJIT_B9( 0xF9, subtract_distinct_register,            HJIT_OP_SRK   )
+        HJIT_B9( 0xFA, add_logical_distinct_register,         HJIT_OP_ALRK  )
+        HJIT_B9( 0xFB, subtract_logical_distinct_register,    HJIT_OP_SLRK  )
+        HJIT_B9( 0xF4, and_distinct_register,                 HJIT_OP_NRK   )
+        HJIT_B9( 0xF6, or_distinct_register,                  HJIT_OP_ORK   )
+        HJIT_B9( 0xF7, exclusive_or_distinct_register,        HJIT_OP_XRK   )
+        HJIT_B9( 0xE8, add_distinct_long_register,            HJIT_OP_AGRK  )
+        HJIT_B9( 0xE9, subtract_distinct_long_register,       HJIT_OP_SGRK  )
+        HJIT_B9( 0xEA, add_logical_distinct_long_register,    HJIT_OP_ALGRK )
+        HJIT_B9( 0xEB, subtract_logical_distinct_long_register, HJIT_OP_SLGRK )
+        HJIT_B9( 0xE4, and_distinct_long_register,            HJIT_OP_NGRK  )
+        HJIT_B9( 0xE6, or_distinct_long_register,             HJIT_OP_OGRK  )
+        HJIT_B9( 0xE7, exclusive_or_distinct_long_register,   HJIT_OP_XGRK  )
         }
         #undef HJIT_B9
+        in->r1 = ip[3] >> 4;
+        in->x2 = ip[3] & 0x0F;
+        switch (in->op)
+        {
+        case HJIT_OP_MLR:           /* (odd r1: specification exception) */
+            if (in->r1 & 1)
+                in->op = HJIT_OP_CALL;
+            break;
+        case HJIT_OP_LOCR: case HJIT_OP_LOCGR:
+            in->imm = ip[2] >> 4;                       /* m3 */
+            break;
+        case HJIT_OP_ARK:  case HJIT_OP_SRK:  case HJIT_OP_ALRK:  case HJIT_OP_SLRK:
+        case HJIT_OP_NRK:  case HJIT_OP_ORK:  case HJIT_OP_XRK:
+        case HJIT_OP_AGRK: case HJIT_OP_SGRK: case HJIT_OP_ALGRK: case HJIT_OP_SLGRK:
+        case HJIT_OP_NGRK: case HJIT_OP_OGRK: case HJIT_OP_XGRK:
+            in->b2 = ip[3] & 0x0F;                      /* r2: first operand  */
+            in->x2 = ip[2] >> 4;                        /* r3: second operand */
+            break;
+        }
+        return;
+
+    /* Stage 12 RRE: B2 op .. r1r2 */
+    case 0xB2:
+        if      (ip[1] == 0x22 && f == ARCH_DEP( insert_program_mask )) in->op = HJIT_OP_IPM;
+        else if (ip[1] == 0x4D && f == ARCH_DEP( copy_access ))         in->op = HJIT_OP_CPYA;
+        else if (ip[1] == 0x4E && f == ARCH_DEP( set_access_register )) in->op = HJIT_OP_SAR;
         in->r1 = ip[3] >> 4;
         in->x2 = ip[3] & 0x0F;
         return;
@@ -2330,9 +2380,19 @@ static inline void ARCH_DEP( hjit_decode_inline )( const BYTE* ip,
         HJIT_EC( 0x7F, compare_logical_immediate_and_branch_relative,        HJIT_OP_CLIJ  )
         HJIT_EC( 0x7D, compare_logical_immediate_and_branch_relative_long,   HJIT_OP_CLGIJ )
         #undef HJIT_EC
+        /* Stage 12 RIE-d: EC r1r3 i2 .. op */
+        case 0xD8: if (f == ARCH_DEP( add_distinct_halfword_immediate                     )) in->op = HJIT_OP_AHIK;    break;
+        case 0xD9: if (f == ARCH_DEP( add_distinct_long_halfword_immediate                )) in->op = HJIT_OP_AGHIK;   break;
+        case 0xDA: if (f == ARCH_DEP( add_logical_distinct_signed_halfword_immediate      )) in->op = HJIT_OP_ALHSIK;  break;
+        case 0xDB: if (f == ARCH_DEP( add_logical_distinct_long_signed_halfword_immediate )) in->op = HJIT_OP_ALGHSIK; break;
         }
         switch (in->op)
         {
+        case HJIT_OP_AHIK: case HJIT_OP_AGHIK: case HJIT_OP_ALHSIK: case HJIT_OP_ALGHSIK:
+            in->b2  = ip[1] & 0x0F;                     /* r3 */
+            in->x2  = 0;
+            in->imm = (S16) fetch_hw( ip + 2 );
+            break;
         case HJIT_OP_CRJ:  case HJIT_OP_CGRJ:  case HJIT_OP_CLRJ:  case HJIT_OP_CLGRJ:
             in->b2   = ip[4] >> 4;                      /* m3 */
             in->disp = 2 * (S16) fetch_hw( ip + 2 );
@@ -2371,8 +2431,37 @@ static inline void ARCH_DEP( hjit_decode_inline )( const BYTE* ip,
         case 0xF: if (f == ARCH_DEP( compare_long_halfword_immediate  )) in->op = HJIT_OP_CGHI; return;
         case 0xC: if (f == ARCH_DEP( multiply_halfword_immediate      )) in->op = HJIT_OP_MHI;  return;
         case 0xD: if (f == ARCH_DEP( multiply_long_halfword_immediate )) in->op = HJIT_OP_MGHI; return;
+        /* Stage 12: TMLH TMLL TMHH TMHL (disp: halfword offset) */
+        case 0x0: if (f == ARCH_DEP( test_under_mask_high      )) { in->op = HJIT_OP_TMX; in->disp = 2; } break;
+        case 0x1: if (f == ARCH_DEP( test_under_mask_low       )) { in->op = HJIT_OP_TMX; in->disp = 0; } break;
+        case 0x2: if (f == ARCH_DEP( test_under_mask_high_high )) { in->op = HJIT_OP_TMX; in->disp = 6; } break;
+        case 0x3: if (f == ARCH_DEP( test_under_mask_high_low  )) { in->op = HJIT_OP_TMX; in->disp = 4; } break;
         }
+        in->imm = (U16) in->imm;
         return;
+
+    /* Stage 12 RI: A5 r1 op i2 (halfword immediates; disp: the      */
+    /* halfword's offset in gr[r1]: HH 6, HL 4, LH 2, LL 0)          */
+    case 0xA5:
+    {
+        INSTR_FUNC fn[16] = {
+            ARCH_DEP( insert_immediate_high_high ),       ARCH_DEP( insert_immediate_high_low ),
+            ARCH_DEP( insert_immediate_low_high ),        ARCH_DEP( insert_immediate_low_low ),
+            ARCH_DEP( and_immediate_high_high ),          ARCH_DEP( and_immediate_high_low ),
+            ARCH_DEP( and_immediate_low_high ),           ARCH_DEP( and_immediate_low_low ),
+            ARCH_DEP( or_immediate_high_high ),           ARCH_DEP( or_immediate_high_low ),
+            ARCH_DEP( or_immediate_low_high ),            ARCH_DEP( or_immediate_low_low ),
+            ARCH_DEP( load_logical_immediate_high_high ), ARCH_DEP( load_logical_immediate_high_low ),
+            ARCH_DEP( load_logical_immediate_low_high ),  ARCH_DEP( load_logical_immediate_low_low ) };
+        const int o = ip[1] & 0x0F;
+        if (f != fn[o])
+            return;
+        static const BYTE ops[4] = { HJIT_OP_IIX, HJIT_OP_NIX, HJIT_OP_OIX, HJIT_OP_LLIX };
+        in->op   = ops[ o >> 2 ];
+        in->disp = 2 * (3 - (o & 3));
+        in->imm  = fetch_hw( ip + 2 );                  /* (U16) */
+        return;
+    }
 
     /* RIL: C0 m1 4 ri2 */
     case 0xC0:
@@ -2426,8 +2515,17 @@ static inline void ARCH_DEP( hjit_decode_inline )( const BYTE* ip,
         if      (ip[1] == 0x44 && f == ARCH_DEP( move_halfword_from_halfword_immediate )) in->op = HJIT_OP_MVHHI;
         else if (ip[1] == 0x4C && f == ARCH_DEP( move_fullword_from_halfword_immediate )) in->op = HJIT_OP_MVHI;
         else if (ip[1] == 0x48 && f == ARCH_DEP( move_long_from_halfword_immediate     )) in->op = HJIT_OP_MVGHI;
+        /* Stage 12: compare storage with i2 */
+        else if (ip[1] == 0x54 && f == ARCH_DEP( compare_halfword_immediate_halfword_storage )) in->op = HJIT_OP_CHHSI;
+        else if (ip[1] == 0x55 && f == ARCH_DEP( compare_logical_immediate_halfword_storage  )) in->op = HJIT_OP_CLHHSI;
+        else if (ip[1] == 0x5C && f == ARCH_DEP( compare_halfword_immediate_storage          )) in->op = HJIT_OP_CHSI;
+        else if (ip[1] == 0x5D && f == ARCH_DEP( compare_logical_immediate_fullword_storage  )) in->op = HJIT_OP_CLFHSI;
+        else if (ip[1] == 0x58 && f == ARCH_DEP( compare_halfword_immediate_long_storage     )) in->op = HJIT_OP_CGHSI;
+        else if (ip[1] == 0x59 && f == ARCH_DEP( compare_logical_immediate_long_storage      )) in->op = HJIT_OP_CLGHSI;
         else return;
         in->imm  = (S16) fetch_hw( ip + 4 );
+        if (in->op == HJIT_OP_CLHHSI || in->op == HJIT_OP_CLFHSI || in->op == HJIT_OP_CLGHSI)
+            in->imm = (U16) in->imm;                    /* (logical: U16) */
         in->r1   = 0;
         in->x2   = 0;
         in->b2   = ip[2] >> 4;
@@ -2467,6 +2565,7 @@ static inline void ARCH_DEP( hjit_decode_inline )( const BYTE* ip,
 
     /* RS: op r1r3 b2d2; RSY: EB r1r3 b2dl dh op (no index reg) */
     case 0x90: case 0x98: case 0xEB: case 0x88: case 0x89:
+    case 0x8C: case 0x8A: case 0xBF: case 0x9A: case 0x9B:     /* (stage 12) */
         if (ip[0] == 0x88 || ip[0] == 0x89)
         {   /* Stage 11 SRL / SLL: source r1 (r3 ignored) */
             if      (ip[0] == 0x88 && f == ARCH_DEP( shift_right_single_logical )) in->op = HJIT_OP_SRL;
@@ -2489,8 +2588,19 @@ static inline void ARCH_DEP( hjit_decode_inline )( const BYTE* ip,
             else if (ip[5] == 0xDF && f == ARCH_DEP( shift_left_single_logical_distinct  )) in->op = HJIT_OP_SLL;
             else return;
         }
-        else
+        else if (ip[0] == 0x90 || ip[0] == 0x98)
             in->op = (ip[0] == 0x90) ? HJIT_OP_STM : HJIT_OP_LM;
+        /* Stage 12 (SRDL: odd r1 is a specification exception) */
+        else if (ip[0] == 0x8C && !(in->r1 & 1) && f == ARCH_DEP( shift_right_double_logical    )) in->op = HJIT_OP_SRDL;
+        else if (ip[0] == 0x8A && f == ARCH_DEP( shift_right_single            )) in->op = HJIT_OP_SRA;
+        else if (ip[0] == 0xBF && (f == ARCH_DEP( insert_characters_under_mask )
+#ifdef OPTION_OPTINST                   /* (opcode.c: ICM split by mask) */
+                                || f == ARCH_DEP( BF_x ) || f == ARCH_DEP( BF_7 ) || f == ARCH_DEP( BF_F )
+#endif
+                                  )) in->op = HJIT_OP_ICM;
+        else if (ip[0] == 0x9A && f == ARCH_DEP( load_access_multiple          )) in->op = HJIT_OP_LAM;
+        else if (ip[0] == 0x9B && f == ARCH_DEP( store_access_multiple         )) in->op = HJIT_OP_STAM;
+        else return;
         in->imm  = ip[1] & 0x0F;    /* r3 */
         in->x2   = 0;
         in->b2   = ip[2] >> 4;
@@ -2521,6 +2631,11 @@ static inline void ARCH_DEP( hjit_decode_inline )( const BYTE* ip,
     /* Stage 11 */
     case 0x5E:  in->op = HJIT_OP_AL;   break;
     case 0x5F:  in->op = HJIT_OP_SL;   break;
+    case 0x71:  /* (stage 12) */
+        if (f != ARCH_DEP( multiply_single ))
+            return;
+        in->op = HJIT_OP_MS;
+        break;
     case 0x47:  /* (any 47xx handler: OPTION_OPTINST splits BC by mask) */
         if (!(ip[1] & 0xF0))
             return;                 /* (BC 0: no-op) */

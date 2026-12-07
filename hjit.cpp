@@ -341,6 +341,31 @@ void emit_tlb( x86::Assembler& a, const HJIT_LAYOUT& L, int aea_ix,
 /*        is in one page here; crossing ones go to the handler)      */
 /* Nothing is changed before the last check that can go to 'slow'.  */
 /*-------------------------------------------------------------------*/
+/*-------------------------------------------------------------------*/
+/* Stage 12: SET_AEA_AR( regs, arn ) (feature.h) after AR(arn) was   */
+/* set to ecx: in AR mode and arn > 0, AEA_AR(arn) = 1 for ALET 0    */
+/* (primary), 7 for ALET 1 (secondary), else 0 (ART: the TLB fast    */
+/* path then goes to the handler). Clobbers edx.                     */
+/*-------------------------------------------------------------------*/
+void emit_set_aea_ar( x86::Assembler& a, const HJIT_LAYOUT& L, int arn )
+{
+    if (arn == 0)
+        return;
+    Label done = a.new_label(), st = a.new_label();
+    a.cmp( x86::byte_ptr( REGS, (int32_t) L.off_asc ), L.asc_armode );
+    a.jne( done );
+    a.mov( x86::edx, 1 );
+    a.test( x86::ecx, x86::ecx );
+    a.jz ( st );
+    a.mov( x86::edx, 7 );
+    a.cmp( x86::ecx, 1 );
+    a.je ( st );
+    a.xor_( x86::edx, x86::edx );
+    a.bind( st );
+    a.mov( x86::dword_ptr( REGS, (int32_t)( L.off_aea_ar + 4 * (5 + arn) )), x86::edx );
+    a.bind( done );
+}
+
 void emit_mem_op( x86::Assembler& a, const HJIT_LAYOUT& L,
                   const HJIT_INLINE& in, Label slow, ColdList& cold )
 {
@@ -495,6 +520,120 @@ void emit_mem_op( x86::Assembler& a, const HJIT_LAYOUT& L,
         a.setnz( x86::cl );
         a.mov  ( CC, x86::cl );
         break;
+
+    /* Stage 12 ICM (general1.c): the bytes selected by m3, left to  */
+    /* right, into GR_L(r1); cc 0 if all inserted bits are 0 (or m3  */
+    /* is 0: one byte was fetched for the access checks only), 1 if  */
+    /* the leftmost inserted bit is 1, else 2                        */
+    case HJIT_OP_ICM:
+    {
+        const int m = in.imm & 15;
+        if (m == 15)
+        {
+            a.mov  ( x86::ecx, x86::dword_ptr( EA ));
+            a.bswap( x86::ecx );
+            a.mov  ( GRL( r1 ), x86::ecx );
+            a.test ( x86::ecx, x86::ecx );
+            emit_cc( a, L, true );
+            break;
+        }
+        if (m == 0)
+        {
+            if (!cc_skip)
+                a.mov( CC, 0 );
+            break;
+        }
+        uint32_t keep = 0xFFFFFFFF;
+        int      j    = 0, top = -1;
+        a.xor_( x86::edx, x86::edx );
+        for (int bit = 3; bit >= 0; bit--)          /* m3 bit 8 = byte 0 */
+        {
+            if (!(m & (1 << bit)))
+                continue;
+            keep &= ~(0xFFu << (8 * bit));
+            if (top < 0)
+                top = 8 * bit + 7;
+            a.movzx( x86::esi, x86::byte_ptr( EA, j++ ));
+            if (bit)
+                a.shl( x86::esi, 8 * bit );
+            a.or_( x86::edx, x86::esi );
+        }
+        a.mov ( x86::ecx, GRL( r1 ));
+        a.and_( x86::ecx, Imm( (int32_t) keep ));
+        a.or_ ( x86::ecx, x86::edx );
+        a.mov ( GRL( r1 ), x86::ecx );
+        if (!cc_skip)
+        {
+            a.test( x86::edx, x86::edx );
+            a.setnz( x86::al );
+            a.bt  ( x86::edx, top );
+            a.setc( x86::cl );
+            a.add ( x86::al, x86::al );
+            a.sub ( x86::al, x86::cl );         /* 2 * nonzero - leftmost */
+            a.mov ( CC, x86::al );
+        }
+        break;
+    }
+
+    /* Stage 12 CHHSI CLHHSI CHSI CLFHSI CGHSI CLGHSI (general3.c):   */
+    /* cc = compare of the storage operand with i2 (in.imm: signed,  */
+    /* or the U16 for the logical ones)                              */
+    case HJIT_OP_CHHSI: case HJIT_OP_CLHHSI: case HJIT_OP_CHSI:
+    case HJIT_OP_CLFHSI: case HJIT_OP_CGHSI: case HJIT_OP_CLGHSI:
+    {
+        if (cc_skip)
+            break;                      /* (the access checks still ran) */
+        const bool sgn = in.op == HJIT_OP_CHHSI || in.op == HJIT_OP_CHSI
+                      || in.op == HJIT_OP_CGHSI;
+        if (in.op == HJIT_OP_CHHSI || in.op == HJIT_OP_CLHHSI)
+        {
+            a.movzx( x86::ecx, x86::word_ptr( EA ));
+            a.rol  ( x86::cx, 8 );
+            if (sgn) a.movsx( x86::rcx, x86::cx );
+        }
+        else if (in.op == HJIT_OP_CHSI || in.op == HJIT_OP_CLFHSI)
+        {
+            a.mov  ( x86::ecx, x86::dword_ptr( EA ));
+            a.bswap( x86::ecx );                       /* (zero-extends) */
+            if (sgn) a.movsxd( x86::rcx, x86::ecx );
+        }
+        else
+        {
+            a.mov  ( x86::rcx, x86::qword_ptr( EA ));
+            a.bswap( x86::rcx );
+        }
+        a.cmp( x86::rcx, Imm( in.imm ));               /* (imm32 sign-extended) */
+        emit_cc( a, L, sgn );
+        break;
+    }
+
+    /* Stage 12 LAM / STAM (general1.c, general2.c): AR(r1..r3)      */
+    /* <-> fullwords; LAM then SET_AEA_AR for each (address          */
+    /* fullword-aligned and in one page: emit_inline_mem)           */
+    case HJIT_OP_LAM:
+    case HJIT_OP_STAM:
+    {
+        const int cnt = ((in.imm - r1) & 15) + 1;
+        auto AR = [&]( int r ) { return x86::dword_ptr( REGS, (int32_t)( L.off_ar + 4 * r )); };
+        for (int i = 0; i < cnt; i++)
+        {
+            const int r = (r1 + i) & 15;
+            if (in.op == HJIT_OP_STAM)
+            {
+                a.mov  ( x86::ecx, AR( r ));
+                a.bswap( x86::ecx );
+                a.mov  ( x86::dword_ptr( EA, 4 * i ), x86::ecx );
+            }
+            else
+            {
+                a.mov  ( x86::ecx, x86::dword_ptr( EA, 4 * i ));
+                a.bswap( x86::ecx );
+                a.mov  ( AR( r ), x86::ecx );
+                emit_set_aea_ar( a, L, r );
+            }
+        }
+        break;
+    }
     default:
         a.jmp( slow );      /* (not reached: decoder only sends the above) */
         break;
@@ -524,7 +663,8 @@ enum AluKind { K_NONE, K_LOAD, K_LTEST, K_ADDS, K_SUBS, K_ADDL, K_SUBL, K_ADC, K
                K_AND, K_OR, K_XOR, K_CMPS, K_CMPL, K_MUL, K_STORE, K_STOREH, K_LOADH,
                K_STOREI };
 enum AluExt  { E_NO, E_S, E_Z, E_T };
-struct Alu { AluKind kind; int w; bool mem; int opw; AluExt ext; bool imm; };
+struct Alu { AluKind kind; int w; bool mem; int opw; AluExt ext; bool imm;
+             bool dist; /* stage 12: first operand GR(b2), result to r1 */ };
 
 Alu alu_info( int op )
 {
@@ -638,6 +778,29 @@ Alu alu_info( int op )
     case HJIT_OP_MVHHI: return { K_STOREI, 0, true,  2, E_NO, true };
     case HJIT_OP_MVHI:  return { K_STOREI, 0, true,  4, E_NO, true };
     case HJIT_OP_MVGHI: return { K_STOREI, 0, true,  8, E_NO, true };
+    /* Stage 12: distinct operands (r1 = GR(b2) op second operand)   */
+    case HJIT_OP_ARK:   return { K_ADDS,  32, false, 4, E_NO, false, true };
+    case HJIT_OP_SRK:   return { K_SUBS,  32, false, 4, E_NO, false, true };
+    case HJIT_OP_ALRK:  return { K_ADDL,  32, false, 4, E_NO, false, true };
+    case HJIT_OP_SLRK:  return { K_SUBL,  32, false, 4, E_NO, false, true };
+    case HJIT_OP_NRK:   return { K_AND,   32, false, 4, E_NO, false, true };
+    case HJIT_OP_ORK:   return { K_OR,    32, false, 4, E_NO, false, true };
+    case HJIT_OP_XRK:   return { K_XOR,   32, false, 4, E_NO, false, true };
+    case HJIT_OP_AGRK:  return { K_ADDS,  64, false, 8, E_NO, false, true };
+    case HJIT_OP_SGRK:  return { K_SUBS,  64, false, 8, E_NO, false, true };
+    case HJIT_OP_ALGRK: return { K_ADDL,  64, false, 8, E_NO, false, true };
+    case HJIT_OP_SLGRK: return { K_SUBL,  64, false, 8, E_NO, false, true };
+    case HJIT_OP_NGRK:  return { K_AND,   64, false, 8, E_NO, false, true };
+    case HJIT_OP_OGRK:  return { K_OR,    64, false, 8, E_NO, false, true };
+    case HJIT_OP_XGRK:  return { K_XOR,   64, false, 8, E_NO, false, true };
+    /* (ALHSIK/ALGHSIK: the handler subtracts -i2 for i2 < 0; the    */
+    /* carry of adding the sign-extended i2 is the same as its       */
+    /* "no borrow", so the cc is the same)                           */
+    case HJIT_OP_AHIK:    return { K_ADDS, 32, false, 4, E_NO, true, true };
+    case HJIT_OP_AGHIK:   return { K_ADDS, 64, false, 4, E_S,  true, true };
+    case HJIT_OP_ALHSIK:  return { K_ADDL, 32, false, 4, E_NO, true, true };
+    case HJIT_OP_ALGHSIK: return { K_ADDL, 64, false, 4, E_S,  true, true };
+    case HJIT_OP_MS:    return { K_MUL,   32, true,  4, E_NO };
     default:            return { K_NONE,   0, false, 0, E_NO };
     }
 }
@@ -660,6 +823,8 @@ void emit_alu( x86::Assembler& a, const HJIT_LAYOUT& L, const HJIT_INLINE& in,
     const x86::Gp C = g ? x86::rcx : x86::ecx;     /* second operand */
     const x86::Gp T = g ? x86::rdx : x86::edx;     /* result         */
     const x86::Mem R1 = g ? GRG( r1 ) : GRL( r1 );
+    /* First operand: r1, or (stage 12 distinct ops) GR(b2) */
+    const x86::Mem S1 = !u.dist ? R1 : g ? GRG( in.b2 ) : GRL( in.b2 );
 
     /* Stores: GR to storage, nothing else */
     if (u.kind == K_STORE || u.kind == K_STOREH)
@@ -770,7 +935,7 @@ void emit_alu( x86::Assembler& a, const HJIT_LAYOUT& L, const HJIT_INLINE& in,
     case K_SUBS:
     {
         Label ovf = a.new_label(), done = a.new_label();
-        a.mov( T, R1 );
+        a.mov( T, S1 );
         if (u.kind == K_ADDS) a.add( T, C ); else a.sub( T, C );
         a.jo  ( ovf );
         a.mov ( R1, T );
@@ -791,7 +956,7 @@ void emit_alu( x86::Assembler& a, const HJIT_LAYOUT& L, const HJIT_INLINE& in,
     }
     case K_ADDL:
     case K_SUBL:
-        a.mov( T, R1 );
+        a.mov( T, S1 );
         if (u.kind == K_ADDL) a.add( T, C ); else a.sub( T, C );
         if (!cc_skip)
         {
@@ -820,7 +985,15 @@ void emit_alu( x86::Assembler& a, const HJIT_LAYOUT& L, const HJIT_INLINE& in,
     case K_AND:
     case K_OR:
     case K_XOR:
-        if      (u.kind == K_AND) a.and_( R1, C );
+        if (u.dist)
+        {
+            a.mov( T, S1 );
+            if      (u.kind == K_AND) a.and_( T, C );
+            else if (u.kind == K_OR)  a.or_ ( T, C );
+            else                      a.xor_( T, C );
+            a.mov( R1, T );                 /* (mov keeps the flags) */
+        }
+        else if (u.kind == K_AND) a.and_( R1, C );
         else if (u.kind == K_OR)  a.or_ ( R1, C );
         else                      a.xor_( R1, C );
         if (!cc_skip) { a.setnz( x86::cl ); a.mov( CC, x86::cl ); }
@@ -1034,6 +1207,13 @@ void emit_inline_mem( x86::Assembler& a, const HJIT_LAYOUT& L,
     case HJIT_OP_LM:                    len = 4 * (((in.imm - in.r1) & 15) + 1); break;
     case HJIT_OP_STMG: is_store = true; len = 8 * (((in.imm - in.r1) & 15) + 1); break;
     case HJIT_OP_LMG:                   len = 8 * (((in.imm - in.r1) & 15) + 1); break;
+    /* Stage 12 */
+    case HJIT_OP_ICM:   len = (in.imm & 15) ? __builtin_popcount( in.imm & 15 ) : 1; break;
+    case HJIT_OP_CHHSI: case HJIT_OP_CLHHSI:    len = 2; break;
+    case HJIT_OP_CHSI:  case HJIT_OP_CLFHSI:    len = 4; break;
+    case HJIT_OP_CGHSI: case HJIT_OP_CLGHSI:    len = 8; break;
+    case HJIT_OP_LAM:                   len = 4 * (((in.imm - in.r1) & 15) + 1); break;
+    case HJIT_OP_STAM: is_store = true; len = 4 * (((in.imm - in.r1) & 15) + 1); break;
     default:
     {
         const Alu u = alu_info( in.op );        /* stage 7 (others: L, */
@@ -1056,6 +1236,13 @@ void emit_inline_mem( x86::Assembler& a, const HJIT_LAYOUT& L,
     if (in.b2)
         a.add( EA, x86::qword_ptr( REGS, R( L.off_gr + 8 * GRREC( in.b2 ) )));
     a.and_( EA, x86::qword_ptr( REGS, R( L.off_amask )));
+
+    /* LAM / STAM: FW_CHECK (specification exception: the handler) */
+    if (in.op == HJIT_OP_LAM || in.op == HJIT_OP_STAM)
+    {
+        a.test( x86::al, 3 );
+        a.jnz ( slow );
+    }
 
     /* Crosses a page? (a single byte never does) */
     if (len > 1)
@@ -1586,6 +1773,151 @@ void emit_inline_reg( x86::Assembler& a, const HJIT_LAYOUT& L,
     case HJIT_OP_RXSBG:
         emit_rxsbg( a, L, in );
         break;
+
+    /* Stage 12 ---------------------------------------------------- */
+    /* TMLH TMLL TMHH TMHL (general2.c, esame.c): h1 = halfword & i2; */
+    /* cc 0 if h1 == 0, 3 if h1 == i2, else 1 / 2 as the leftmost    */
+    /* selected bit is 0 / 1                                         */
+    case HJIT_OP_TMX:
+    {
+        if (cc_skip)
+            break;
+        const uint16_t i2 = (uint16_t) in.imm;
+        auto CC = x86::byte_ptr( REGS, (int32_t) L.off_cc );
+        if (i2 == 0)
+        {
+            a.mov( CC, 0 );
+            break;
+        }
+        uint16_t h2 = 0x8000;
+        while (!(h2 & i2))
+            h2 >>= 1;
+        a.movzx( x86::ecx, x86::word_ptr( REGS, (int32_t)( L.off_gr + 8 * GRREC( r1 ) + in.disp )));
+        a.and_ ( x86::ecx, i2 );
+        a.xor_ ( x86::edx, x86::edx );
+        a.test ( x86::ecx, h2 );
+        a.setnz( x86::dl );
+        a.inc  ( x86::edx );                /* 1: leftmost 0, 2: 1 */
+        a.test ( x86::ecx, x86::ecx );
+        a.cmovz( x86::edx, x86::ecx );      /* 0: none */
+        a.mov  ( x86::eax, 3 );
+        a.cmp  ( x86::ecx, i2 );
+        a.cmove( x86::edx, x86::eax );      /* 3: all */
+        a.mov  ( CC, x86::dl );
+        break;
+    }
+    /* NIxx / OIxx (esame.c): halfword op= i2, cc = result != 0;     */
+    /* IIxx: halfword = i2; LLIxx: GR_G = i2 in that halfword        */
+    case HJIT_OP_NIX:
+    case HJIT_OP_OIX:
+    {
+        auto H = x86::word_ptr( REGS, (int32_t)( L.off_gr + 8 * GRREC( r1 ) + in.disp ));
+        if (in.op == HJIT_OP_NIX) a.and_( H, Imm( (int16_t) in.imm ));
+        else                      a.or_ ( H, Imm( (int16_t) in.imm ));
+        if (!cc_skip)
+        {
+            a.setnz( x86::cl );
+            a.mov  ( x86::byte_ptr( REGS, (int32_t) L.off_cc ), x86::cl );
+        }
+        break;
+    }
+    case HJIT_OP_IIX:
+        a.mov( x86::word_ptr( REGS, (int32_t)( L.off_gr + 8 * GRREC( r1 ) + in.disp )),
+               Imm( (int16_t) in.imm ));
+        break;
+    case HJIT_OP_LLIX:
+        a.mov( x86::rax, Imm( (int64_t)( (uint64_t)(uint16_t) in.imm << (8 * in.disp) )));
+        a.mov( GRG( r1 ), x86::rax );
+        break;
+    /* SRDL (general2.c): the pair r1:r1+1 (r1 even) shifted right   */
+    /* logically by n = (d2 + GR(b2)) & 63; SRA: GR_L(r1) shifted    */
+    /* right arithmetically (n > 30: sign fill; a 64-bit sar of the  */
+    /* sign-extended value does that), cc = sign of the result       */
+    case HJIT_OP_SRDL:
+    case HJIT_OP_SRA:
+    {
+        if (in.op == HJIT_OP_SRDL)
+        {
+            a.mov( x86::eax, GRL( r1 ));
+            a.shl( x86::rax, 32 );
+            a.mov( x86::edx, GRL( r1 + 1 ));
+            a.or_( x86::rax, x86::rdx );
+        }
+        else
+            a.movsxd( x86::rax, GRL( r1 ));
+        const bool sra = in.op == HJIT_OP_SRA;
+        if (in.b2)
+        {
+            a.mov( x86::rcx, GRG( in.b2 ));
+            a.add( x86::rcx, Imm( in.disp ));
+            if (sra) a.sar( x86::rax, x86::cl ); else a.shr( x86::rax, x86::cl );
+        }
+        else if (const int n = in.disp & 63)
+        {
+            if (sra) a.sar( x86::rax, n ); else a.shr( x86::rax, n );
+        }
+        if (sra)
+        {
+            a.mov ( GRL( r1 ), x86::eax );
+            a.test( x86::eax, x86::eax );
+            emit_cc( a, L, true );
+        }
+        else
+        {
+            a.mov( GRL( r1 + 1 ), x86::eax );
+            a.shr( x86::rax, 32 );
+            a.mov( GRL( r1 ), x86::eax );
+        }
+        break;
+    }
+    /* MLR (esame.c): r1:r1+1 = GR_L(r1+1) * GR_L(r2), unsigned      */
+    case HJIT_OP_MLR:
+        a.mov( x86::eax, GRL( r1 + 1 ));
+        a.mul( GRL( r2 ));                  /* edx:eax */
+        a.mov( GRL( r1 ), x86::edx );
+        a.mov( GRL( r1 + 1 ), x86::eax );
+        break;
+    /* LOCR / LOCGR (general3.c): if m3 & (8 >> cc): r1 = r2         */
+    case HJIT_OP_LOCR:
+    case HJIT_OP_LOCGR:
+    {
+        int set = 0;                        /* bit cc: the cc values that load */
+        for (int c = 0; c < 4; c++)
+            if (in.imm & (8 >> c))
+                set |= 1 << c;
+        if (set == 0)
+            break;
+        Label skip = a.new_label();
+        if (set != 15)
+        {
+            a.movzx( x86::eax, x86::byte_ptr( REGS, (int32_t) L.off_cc ));
+            a.mov  ( x86::edx, set );
+            a.bt   ( x86::edx, x86::eax );
+            a.jnc  ( skip );
+        }
+        if (in.op == HJIT_OP_LOCGR) { a.mov( x86::rax, GRG( r2 )); a.mov( GRG( r1 ), x86::rax ); }
+        else                        { a.mov( x86::eax, GRL( r2 )); a.mov( GRL( r1 ), x86::eax ); }
+        a.bind( skip );
+        break;
+    }
+    /* IPM (general1.c): GR_LHHCH(r1) = cc << 4 | program mask       */
+    case HJIT_OP_IPM:
+        a.movzx( x86::eax, x86::byte_ptr( REGS, (int32_t) L.off_cc ));
+        a.shl  ( x86::eax, 4 );
+        a.or_  ( x86::al, x86::byte_ptr( REGS, (int32_t) L.off_progmask ));
+        a.mov  ( x86::byte_ptr( REGS, (int32_t)( L.off_gr_l + 8 * GRREC( r1 ) + 3 )), x86::al );
+        break;
+    /* CPYA / SAR (general1.c, general2.c): AR(r1) = AR(r2) / GR_L(r2), */
+    /* then SET_AEA_AR                                               */
+    case HJIT_OP_CPYA:
+    case HJIT_OP_SAR:
+        if (in.op == HJIT_OP_CPYA)
+            a.mov( x86::ecx, x86::dword_ptr( REGS, (int32_t)( L.off_ar + 4 * r2 )));
+        else
+            a.mov( x86::ecx, GRL( r2 ));
+        a.mov( x86::dword_ptr( REGS, (int32_t)( L.off_ar + 4 * r1 )), x86::ecx );
+        emit_set_aea_ar( a, L, r1 );
+        break;
     default:
     {
         const Alu u = alu_info( in.op );        /* stage 7 register ops */
@@ -1983,7 +2315,7 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
         {
         case HJIT_OP_ST:  case HJIT_OP_STG: case HJIT_OP_STC: case HJIT_OP_STH:
         case HJIT_OP_MVI: case HJIT_OP_NI:  case HJIT_OP_OI:  case HJIT_OP_XI:
-        case HJIT_OP_STM: case HJIT_OP_STMG:
+        case HJIT_OP_STM: case HJIT_OP_STMG: case HJIT_OP_STAM:
         case HJIT_OP_STY: case HJIT_OP_STFH:
         case HJIT_OP_MVC: case HJIT_OP_XC:
             return true;
@@ -2020,6 +2352,9 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
         case HJIT_OP_NI:  case HJIT_OP_OI:  case HJIT_OP_XI:
         case HJIT_OP_STM: case HJIT_OP_LM:  case HJIT_OP_STMG: case HJIT_OP_LMG:
         case HJIT_OP_MVC: case HJIT_OP_CLC: case HJIT_OP_XC:
+        case HJIT_OP_ICM: case HJIT_OP_LAM: case HJIT_OP_STAM:
+        case HJIT_OP_CHHSI: case HJIT_OP_CLHHSI: case HJIT_OP_CHSI:
+        case HJIT_OP_CLFHSI: case HJIT_OP_CGHSI: case HJIT_OP_CLGHSI:
             return true;
         default:
             return alu_info( inl[k].op ).mem;
@@ -2030,7 +2365,8 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
         const int op = inl[k].op;
         const AluKind kd = alu_info( op ).kind;
         return op == HJIT_OP_BRC || op == HJIT_OP_BRCL || op == HJIT_OP_BCR
-            || op == HJIT_OP_BC  || kd == K_ADC || kd == K_SBB;
+            || op == HJIT_OP_BC  || kd == K_ADC || kd == K_SBB
+            || op == HJIT_OP_LOCR || op == HJIT_OP_LOCGR || op == HJIT_OP_IPM;
     };
     auto cc_writes = [&]( int k )       /* always, when it completes */
     {
@@ -2044,6 +2380,10 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
         case HJIT_OP_NI:  case HJIT_OP_OI:  case HJIT_OP_XI:
         case HJIT_OP_SRAG:
         case HJIT_OP_CLC: case HJIT_OP_XC:
+        case HJIT_OP_ICM: case HJIT_OP_TMX: case HJIT_OP_NIX: case HJIT_OP_OIX:
+        case HJIT_OP_SRA:
+        case HJIT_OP_CHHSI: case HJIT_OP_CLHHSI: case HJIT_OP_CHSI:
+        case HJIT_OP_CLFHSI: case HJIT_OP_CGHSI: case HJIT_OP_CLGHSI:
             return true;
         case HJIT_OP_RXSBG:             /* RISBG RNSBG ROSBG RXSBG */
             return inl[k].bytes[5] == 0x55 || inl[k].bytes[5] == 0x54
@@ -2413,6 +2753,9 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
         case HJIT_OP_MVI: case HJIT_OP_CLI: case HJIT_OP_TM:
         case HJIT_OP_NI:  case HJIT_OP_OI:  case HJIT_OP_XI:
         case HJIT_OP_STM: case HJIT_OP_LM:  case HJIT_OP_STMG: case HJIT_OP_LMG:
+        case HJIT_OP_ICM: case HJIT_OP_LAM: case HJIT_OP_STAM:          /* stage 12 */
+        case HJIT_OP_CHHSI: case HJIT_OP_CLHHSI: case HJIT_OP_CHSI:
+        case HJIT_OP_CLFHSI: case HJIT_OP_CGHSI: case HJIT_OP_CLGHSI:
             emit_inline_mem( a, L, in, SLOW( k ), cold );
             break;
 

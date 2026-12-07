@@ -114,6 +114,11 @@ typedef struct HJIT_LAYOUT
     size_t  off_tlb_storkey;/* tlb.storkey[0] (BYTE*)                */
     int     skey_pair;      /* 1: two key bytes per 4K page (even,   */
                             /* odd; IS_DOUBLE_KEYED_4K_BYTE_BLOCK)   */
+
+    /* Stage 12 (access registers: CPYA SAR LAM STAM, SET_AEA_AR)    */
+    size_t  off_ar;         /* ar[0] (U32)                           */
+    size_t  off_asc;        /* psw.asc (BYTE)                        */
+    uint8_t asc_armode;     /* PSW_ACCESS_REGISTER_MODE              */
 }
 HJIT_LAYOUT;
 
@@ -259,6 +264,37 @@ enum
     HJIT_OP_LARL,           /* C0x0  LARL r1,ri2  (imm = ri2)        */
     HJIT_OP_BC,             /* 47    BC  m1,d2(x2,b2) (m1 in r1 != 0)*/
     HJIT_OP_BALR,           /* 05    BALR r1,r2   (r2 in x2, != 0)   */
+    /* Stage 12 */
+    HJIT_OP_ICM,            /* BF    ICM  r1,m3,d2(b2)  (imm = m3)   */
+    /* RI on a GR halfword: imm = i2 (U16), disp = the halfword's    */
+    /* byte offset in gr[r1] (LL 0, LH 2, HL 4, HH 6)                */
+    HJIT_OP_TMX,            /* A7x0-3 TMLH TMLL TMHH TMHL            */
+    HJIT_OP_NIX,            /* A5x4-7 NIHH NIHL NILH NILL            */
+    HJIT_OP_OIX,            /* A5x8-B OIHH OIHL OILH OILL            */
+    HJIT_OP_IIX,            /* A5x0-3 IIHH IIHL IILH IILL            */
+    HJIT_OP_LLIX,           /* A5xC-F LLIHH LLIHL LLILH LLILL        */
+    HJIT_OP_SRDL,           /* 8C    SRDL r1,d2(b2)  (r1 even)       */
+    HJIT_OP_SRA,            /* 8A    SRA  r1,d2(b2)                  */
+    HJIT_OP_MLR,            /* B996  MLR  r1,r2      (r1 even)       */
+    /* Distinct operands: r1 = (GR(b2) op GR(x2)) or (GR(b2) op imm) */
+    /* (RRF-a r1,r2,r3: b2 = r2, x2 = r3; RIE-d r1,r3,i2: b2 = r3)   */
+    HJIT_OP_ARK,   HJIT_OP_SRK,   HJIT_OP_ALRK,  HJIT_OP_SLRK,
+    HJIT_OP_NRK,   HJIT_OP_ORK,   HJIT_OP_XRK,
+    HJIT_OP_AGRK,  HJIT_OP_SGRK,  HJIT_OP_ALGRK, HJIT_OP_SLGRK,
+    HJIT_OP_NGRK,  HJIT_OP_OGRK,  HJIT_OP_XGRK,
+    HJIT_OP_AHIK,  HJIT_OP_AGHIK, HJIT_OP_ALHSIK, HJIT_OP_ALGHSIK,
+    HJIT_OP_MS,             /* 71    MS   r1,d2(x2,b2)               */
+    HJIT_OP_LOCR,           /* B9F2  LOCR  r1,r2,m3  (imm = m3)      */
+    HJIT_OP_LOCGR,          /* B9E2  LOCGR r1,r2,m3                  */
+    /* SIL E554-E55D d1(b1),i2: compare storage with an immediate    */
+    HJIT_OP_CHHSI, HJIT_OP_CLHHSI, HJIT_OP_CHSI, HJIT_OP_CLFHSI,
+    HJIT_OP_CGHSI, HJIT_OP_CLGHSI,
+    HJIT_OP_IPM,            /* B222  IPM  r1                         */
+    /* Access registers                                              */
+    HJIT_OP_CPYA,           /* B24D  CPYA a1,a2   (a2 in x2)         */
+    HJIT_OP_SAR,            /* B24E  SAR  a1,r2   (r2 in x2)         */
+    HJIT_OP_LAM,            /* 9A    LAM  a1,a3,d2(b2) (imm = a3)    */
+    HJIT_OP_STAM,           /* 9B    STAM a1,a3,d2(b2)               */
     HJIT_OP_COUNT
 };
 #define HJIT_MAX_OPS  256       /* stats.inline_slow_op size        */
