@@ -834,6 +834,7 @@
 #undef _CASE_HOME_SET_AEA_MODE
 #undef TEST_SET_AEA_MODE
 #undef SET_AEA_AR
+#undef AEA_AR_ALB
 #undef MADDR
 
 #if defined(FEATURE_DUAL_ADDRESS_SPACE) && defined(FEATURE_LINKAGE_STACK)
@@ -898,7 +899,7 @@ do { \
       else if ((_regs)->AR((_arn)) == ALET_SECONDARY) \
         (_regs)->AEA_AR((_arn)) = 7; \
       else \
-        (_regs)->AEA_AR((_arn)) = 0; \
+        (_regs)->AEA_AR((_arn)) = AEA_AR_ALB((_regs), (_arn)); \
      } \
   } while (0)
 #else
@@ -918,6 +919,22 @@ do \
 } while (0)
 
 
+#if defined(FEATURE_ACCESS_REGISTERS)
+ /*
+  * AEA_AR value for an access register holding an ALET other than 0
+  * and 1: its ALB entry (CR_ALB_OFFSET + arn) if that entry was made
+  * by ART of this same ALET with the same CR2, CR5 and CR8 (and no
+  * purge_alb since), else 0 (a new ART on the next access).
+  */
+  #define AEA_AR_ALB(_regs, _arn) \
+    ( ((_regs)->alb_alet[(_arn)] == (_regs)->AR((_arn)) \
+       && (_regs)->alb_alet[(_arn)] != 0 \
+       && (_regs)->alb_cr2[(_arn)] == (_regs)->CR_G(2) \
+       && (_regs)->alb_cr5[(_arn)] == (_regs)->CR_G(5) \
+       && (_regs)->alb_cr8[(_arn)] == (_regs)->CR_G(8)) \
+      ? CR_ALB_OFFSET + (_arn) : 0 )
+#endif
+
  /*
   * Reset aea_ar vector to indicate the appropriate
   * control register:
@@ -934,7 +951,7 @@ do \
           (_regs)->AEA_AR(i) = 1; \
       for (i = 1; i < 16; i++) { \
         if ((_regs)->AR(i) == ALET_SECONDARY) (_regs)->AEA_AR(i) = 7; \
-        else if ((_regs)->AR(i) != ALET_PRIMARY) (_regs)->AEA_AR(i) = 0; \
+        else if ((_regs)->AR(i) != ALET_PRIMARY) (_regs)->AEA_AR(i) = AEA_AR_ALB((_regs), i); \
       } \
       break;
 #else

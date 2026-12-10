@@ -119,6 +119,13 @@ typedef struct HJIT_LAYOUT
     size_t  off_ar;         /* ar[0] (U32)                           */
     size_t  off_asc;        /* psw.asc (BYTE)                        */
     uint8_t asc_armode;     /* PSW_ACCESS_REGISTER_MODE              */
+
+    /* ALET cache (feature.h AEA_AR_ALB)                             */
+    size_t  off_alb_alet;   /* alb_alet[0] (U32)                     */
+    size_t  off_alb_cr2;    /* alb_cr2[0]  (U64)                     */
+    size_t  off_alb_cr5;    /* alb_cr5[0]  (U64)                     */
+    size_t  off_alb_cr8;    /* alb_cr8[0]  (U64)                     */
+    int     cr_alb_offset;  /* CR_ALB_OFFSET                         */
 }
 HJIT_LAYOUT;
 

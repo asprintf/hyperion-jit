@@ -156,6 +156,11 @@
           static_assert( sizeof( ((REGS*)0)->ar[0] ) == 4, "ar" );
           static_assert( sizeof( ((REGS*)0)->psw.asc ) == 1, "asc" );
           static_assert( ALET_PRIMARY == 0 && ALET_SECONDARY == 1, "alet" );
+          layout.off_alb_alet    = offsetof( REGS, alb_alet[0] );
+          layout.off_alb_cr2     = offsetof( REGS, alb_cr2[0] );
+          layout.off_alb_cr5     = offsetof( REGS, alb_cr5[0] );
+          layout.off_alb_cr8     = offsetof( REGS, alb_cr8[0] );
+          layout.cr_alb_offset   = CR_ALB_OFFSET;
 
           /* Bit-fields: set one in a zeroed REGS, see which byte    */
           /* and bit changed                                         */

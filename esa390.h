@@ -306,7 +306,9 @@ struct DAT
     BYTE   *storkey;        /* ->Storage key                         */
     U16     xcode;          /* Translation exception code            */
     u_int   pvtaddr:1,      /* 1=Private address space               */
-            protect:2;      /* 1=Page prot, 2=ALE prot               */
+            protect:2,      /* 1=Page prot, 2=ALE prot               */
+            alefo:1;        /* translate_alet: the ALE is fetch-only */
+                            /* (ALET cache: never reused, AEA_AR_ALB) */
 };
 typedef struct DAT  DAT;
 

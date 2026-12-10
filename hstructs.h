@@ -431,6 +431,17 @@ struct REGS {                           /* Processor registers       */
 
         BYTE    aea_aleprot[16];        /* ale protected             */
 
+        /* ALET cache: the ALET whose ART result is in CR(CR_ALB_OFFSET */
+        /* + arn) and what that result depended on. SET_AEA_MODE and    */
+        /* SET_AEA_AR reuse the entry (AEA_AR = CR_ALB_OFFSET + arn)    */
+        /* instead of 0 (new ART) when AR(arn) and CR2, CR5, CR8 still  */
+        /* match. 0 = none (ALETs 0 and 1 never go through ART);        */
+        /* purge_alb clears them, like a real ALB purge.                */
+        U32     alb_alet[16];
+        U64     alb_cr2[16];
+        U64     alb_cr5[16];
+        U64     alb_cr8[16];
+
      /* Function pointers */
         pi_func  program_interrupt;
 

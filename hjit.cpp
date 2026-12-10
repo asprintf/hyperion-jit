@@ -344,14 +344,17 @@ void emit_tlb( x86::Assembler& a, const HJIT_LAYOUT& L, int aea_ix,
 /*-------------------------------------------------------------------*/
 /* Stage 12: SET_AEA_AR( regs, arn ) (feature.h) after AR(arn) was   */
 /* set to ecx: in AR mode and arn > 0, AEA_AR(arn) = 1 for ALET 0    */
-/* (primary), 7 for ALET 1 (secondary), else 0 (ART: the TLB fast    */
-/* path then goes to the handler). Clobbers edx.                     */
+/* (primary), 7 for ALET 1 (secondary), else AEA_AR_ALB: the ALB     */
+/* entry CR_ALB_OFFSET + arn if it was made by ART of this ALET with */
+/* the same CR2, CR5, CR8, else 0 (ART: the TLB fast path then goes  */
+/* to the handler). Clobbers edx.                                    */
 /*-------------------------------------------------------------------*/
 void emit_set_aea_ar( x86::Assembler& a, const HJIT_LAYOUT& L, int arn )
 {
     if (arn == 0)
         return;
-    Label done = a.new_label(), st = a.new_label();
+    Label done = a.new_label(), st = a.new_label(), zero = a.new_label();
+    auto CRG = [&]( int r ) { return x86::qword_ptr( REGS, (int32_t)( L.off_cr + 8 * (1 + r) )); };
     a.cmp( x86::byte_ptr( REGS, (int32_t) L.off_asc ), L.asc_armode );
     a.jne( done );
     a.mov( x86::edx, 1 );
@@ -360,6 +363,21 @@ void emit_set_aea_ar( x86::Assembler& a, const HJIT_LAYOUT& L, int arn )
     a.mov( x86::edx, 7 );
     a.cmp( x86::ecx, 1 );
     a.je ( st );
+    /* AEA_AR_ALB (ecx != 0 here, so equal means a valid entry) */
+    a.cmp( x86::ecx, x86::dword_ptr( REGS, (int32_t)( L.off_alb_alet + 4 * arn )));
+    a.jne( zero );
+    a.mov( x86::rdx, CRG( 2 ));
+    a.cmp( x86::rdx, x86::qword_ptr( REGS, (int32_t)( L.off_alb_cr2 + 8 * arn )));
+    a.jne( zero );
+    a.mov( x86::rdx, CRG( 5 ));
+    a.cmp( x86::rdx, x86::qword_ptr( REGS, (int32_t)( L.off_alb_cr5 + 8 * arn )));
+    a.jne( zero );
+    a.mov( x86::rdx, CRG( 8 ));
+    a.cmp( x86::rdx, x86::qword_ptr( REGS, (int32_t)( L.off_alb_cr8 + 8 * arn )));
+    a.jne( zero );
+    a.mov( x86::edx, L.cr_alb_offset + arn );
+    a.jmp( st );
+    a.bind( zero );
     a.xor_( x86::edx, x86::edx );
     a.bind( st );
     a.mov( x86::dword_ptr( REGS, (int32_t)( L.off_aea_ar + 4 * (5 + arn) )), x86::edx );

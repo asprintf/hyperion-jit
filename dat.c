@@ -220,8 +220,11 @@ void ARCH_DEP( do_purge_alb )( REGS* regs )
 {
     int  i;
     for (i=1; i < 16; i++)
+    {
         if (regs->AEA_AR(i) >= CR_ALB_OFFSET)
             regs->AEA_AR(i) = 0;
+        regs->alb_alet[i] = 0;      /* (ALET cache: see SET_AEA_AR) */
+    }
 }
 
 /*-------------------------------------------------------------------*/
@@ -449,6 +452,7 @@ BYTE   *mn;                             /* Mainstor address          */
 int     i;                              /* Array subscript           */
 
     regs->dat.protect = 0;
+    regs->dat.alefo   = 1;      /* (no ALE yet: never cache) */
 
     /* [5.8.4.3] Check the reserved bits in the ALET */
     if ( alet & ALET_RESV )
@@ -567,6 +571,7 @@ int     i;                              /* Array subscript           */
     } /* end if(!ACC_SPECIAL_ART) */
 
     /* [5.8.4.8] Check for access-list controlled protection */
+    regs->dat.alefo = (ale[0] & ALE0_FETCHONLY) ? 1 : 0;
     if (ale[0] & ALE0_FETCHONLY)
     {
         if (acctype & (ACC_WRITE|ACC_CHECK))
@@ -792,6 +797,17 @@ U16     eax;                            /* Authorization index       */
                     regs->AEA_AR(arn) = CR_ALB_OFFSET + arn;
                     regs->AEA_COMMON(CR_ALB_OFFSET + arn) = (regs->dat.asd & ASD_PRIVATE) == 0;
                     regs->aea_aleprot[arn] = regs->dat.protect & 2;
+
+                    /* ALET cache (see AEA_AR_ALB): what this ART used */
+                    if (!SIE_ACTIVE( regs ) && alet == regs->AR( arn ) && !regs->dat.alefo)
+                    {
+                        regs->alb_alet[arn] = alet;
+                        regs->alb_cr2[arn]  = regs->CR_G(2);
+                        regs->alb_cr5[arn]  = regs->CR_G(5);
+                        regs->alb_cr8[arn]  = regs->CR_G(8);
+                    }
+                    else
+                        regs->alb_alet[arn] = 0;
                 }
 
             } /* end switch(alet) */
@@ -2437,6 +2453,7 @@ int     ix = TLBIX(addr);               /* TLB index                 */
             regs->AEA_AR(arn) = CR_ALB_OFFSET + arn;
             regs->AEA_COMMON(CR_ALB_OFFSET + arn) = (regs->dat.asd & ASD_PRIVATE) == 0;
             regs->aea_aleprot[arn] = HOSTREGS->dat.protect & 2;
+            regs->alb_alet[arn] = 0;    /* not an ART result: no reuse */
         }
 
         /* Convert host real address to host absolute address.
