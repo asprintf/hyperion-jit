@@ -1184,14 +1184,14 @@ void emit_rxsbg( x86::Assembler& a, const HJIT_LAYOUT& L, const HJIT_INLINE& in 
 /* Any failed check jumps to 'slow' with nothing changed yet; that   */
 /* calls the real handler. Clobbers rax rcx rdx rsi rdi only.        */
 /*-------------------------------------------------------------------*/
-void emit_inline_mem( x86::Assembler& a, const HJIT_LAYOUT& L,
-                      const HJIT_INLINE& in, Label slow, ColdList& cold )
+/*-------------------------------------------------------------------*/
+/* Operand length and kind of access of an emit_inline_mem op (as  */
+/* the handler's MADDR)                                              */
+/*-------------------------------------------------------------------*/
+void mem_info( const HJIT_INLINE& in, int& len, bool& is_store )
 {
-    const x86::Gp EA   = x86::rax;
-
-    /* Operand length and kind of access (as the handler's MADDR) */
-    int  len      = 4;
-    bool is_store = false;
+    len      = 4;
+    is_store = false;
     switch (in.op)
     {
     case HJIT_OP_LG:  case HJIT_OP_LTG:                  len = 8; break;
@@ -1225,6 +1225,107 @@ void emit_inline_mem( x86::Assembler& a, const HJIT_LAYOUT& L,
         break;
     }
     }
+}
+
+/*-------------------------------------------------------------------*/
+/* HERCULES_JIT_SLOWWHY: classify an inline fallback. Called from    */
+/* the fallback stub before the handler, so regs still holds the     */
+/* state the inline code saw. Repeats the checks of emit_inline_mem / */
+/* emit_ss / emit_tlb in their order; the first that fails counts.   */
+/* p1 = op | r1 << 8 | x2 << 16 | b2 << 24 | (U16) imm << 32 |       */
+/*      kind << 48 (0 other, 1 emit_inline_mem, 2 emit_ss);          */
+/* p2 = (U32) disp | bytes[1] << 32.                                 */
+/*-------------------------------------------------------------------*/
+int slow_tlb_why( const HJIT_LAYOUT& L, const unsigned char* regs,
+                  int b, int x, int32_t disp, int len, bool is_store,
+                  uint8_t acc )
+{
+    auto U64 = [&]( size_t off ) { uint64_t v; std::memcpy( &v, regs + off, 8 ); return v; };
+    auto U32 = [&]( size_t off ) { uint32_t v; std::memcpy( &v, regs + off, 4 ); return v; };
+    auto I32 = [&]( size_t off ) { int32_t  v; std::memcpy( &v, regs + off, 4 ); return v; };
+    auto U8  = [&]( size_t off ) { return regs[ off ]; };
+
+    uint64_t ea = (uint64_t)(int64_t) disp;
+    if (x) ea += U64( L.off_gr + 8 * x );
+    if (b) ea += U64( L.off_gr + 8 * b );
+    ea &= U64( L.off_amask );
+
+    if (len > 1 && (ea & HJIT_Z_PAGE_BYTEMASK) > (uint64_t)(HJIT_Z_PAGE_BYTEMASK + 1 - len))
+        return HJIT_SWHY_CROSS;
+
+    const int64_t crn = I32( L.off_aea_ar + 4 * (5 + b) );
+    if (!crn)
+        return HJIT_SWHY_ALET;
+
+    const size_t ix = (ea >> HJIT_Z_TLB_SHIFT) & HJIT_Z_TLB_MASK;
+    if (U64( L.off_cr + 8 + 8 * crn ) != U64( L.off_tlb_asd + 8 * ix )
+     && !(U8( L.off_tlb_common + ix ) & U8( L.off_aea_common + 1 + crn )))
+        return HJIT_SWHY_ASD;
+
+    const uint8_t pkey = U8( L.off_pkey );
+    if (pkey && U8( L.off_tlb_skey + ix ) != pkey
+     && (is_store || !U8( L.off_tlb_fetchok + ix )))
+        return HJIT_SWHY_KEY;
+
+    if (((ea & HJIT_Z_TLBID_PAGEMASK) | U32( L.off_tlbid )) != U64( L.off_tlb_vaddr + 8 * ix ))
+        return HJIT_SWHY_MISS;
+
+    if (!(U8( L.off_tlb_acc + ix ) & acc))
+        return HJIT_SWHY_ACC;
+
+    return -1;                  /* this operand would have hit */
+}
+
+void hjit_slow_why( HJIT_CTX* ctx, const unsigned char* regs,
+                    uint64_t p1, uint64_t p2 )
+{
+    const HJIT_LAYOUT& L = backend( ctx )->layout;
+    HJIT_INLINE in = {};
+    in.op       = (uint8_t)  p1;
+    in.r1       = (uint8_t) (p1 >> 8);
+    in.x2       = (uint8_t) (p1 >> 16);
+    in.b2       = (uint8_t) (p1 >> 24);
+    in.imm      = (int16_t) (p1 >> 32);
+    in.disp     = (int32_t) (uint32_t) p2;
+    in.bytes[1] = (uint8_t) (p2 >> 32);
+    const int kind = (int)(p1 >> 48) & 0xFF;
+    int why = HJIT_SWHY_REG;
+
+    if (kind == 1)
+    {
+        int  len;
+        bool is_store;
+        mem_info( in, len, is_store );
+        const uint8_t acc = is_store ? HJIT_ACC_WRITE : HJIT_ACC_READ;
+        why = slow_tlb_why( L, regs, in.b2, in.x2, in.disp, len, is_store, acc );
+    }
+    else if (kind == 2)
+    {   /* as emit_ss: XC of one address = operand 1 only; else 2, 1 */
+        const int  len    = in.bytes[1] + 1;
+        const int  b1     = in.r1;
+        const int  d1     = in.imm & 0xFFF;
+        const bool st1    = in.op != HJIT_OP_CLC;
+        const uint8_t wr  = len > 1 ? HJIT_ACC_CHECK : HJIT_ACC_WRITE;
+        why = -1;
+        if (!(in.op == HJIT_OP_XC && b1 == in.b2 && d1 == in.disp))
+            why = slow_tlb_why( L, regs, in.b2, 0, in.disp, len, false, HJIT_ACC_READ );
+        if (why < 0)
+            why = slow_tlb_why( L, regs, b1, 0, d1, len, st1, st1 ? wr : HJIT_ACC_READ );
+    }
+    if (why < 0)
+        why = HJIT_SWHY_OTHER;
+    ctx->stats.slow_why[ why ]++;
+}
+
+void emit_inline_mem( x86::Assembler& a, const HJIT_LAYOUT& L,
+                      const HJIT_INLINE& in, Label slow, ColdList& cold )
+{
+    const x86::Gp EA   = x86::rax;
+
+    /* Operand length and kind of access (as the handler's MADDR) */
+    int  len;
+    bool is_store;
+    mem_info( in, len, is_store );
 
 
     auto R = [&]( size_t off ) { return (int32_t) off; };
@@ -1985,6 +2086,10 @@ extern "C" HJIT_CTX* hjit_create( const HJIT_LAYOUT* layout )
     }
     be->layout = *layout;
     ctx->priv  = be;
+    {
+        const char* sw = std::getenv( "HERCULES_JIT_SLOWWHY" );
+        ctx->slowwhy = (sw && *sw && *sw != '0') ? 1 : 0;
+    }
     if (!gen_glue( ctx ))
     {
         delete be;
@@ -3103,6 +3208,22 @@ extern "C" HJIT_BLOCK hjit_compile( HJIT_CTX* ctx, int n,
         a.bind( slow[k] );
         a.inc ( x86::qword_ptr( CTX, s_all ));
         a.inc ( x86::qword_ptr( CTX, CTXOFF( stats.inline_slow_op ) + 8 * (inl[k].op & (HJIT_MAX_OPS - 1)) ));
+        if (ctx->slowwhy)
+        {   /* classify it (hjit_slow_why) before the handler runs */
+            const HJIT_INLINE& in = inl[k];
+            const uint64_t kind = (in.op == HJIT_OP_MVC || in.op == HJIT_OP_CLC
+                                || in.op == HJIT_OP_XC) ? 2 : is_mem( k ) ? 1 : 0;
+            const uint64_t p1 = (uint64_t) in.op | (uint64_t) in.r1 << 8
+                              | (uint64_t) in.x2 << 16 | (uint64_t) in.b2 << 24
+                              | (uint64_t)(uint16_t) in.imm << 32 | kind << 48;
+            const uint64_t p2 = (uint64_t)(uint32_t) in.disp
+                              | (uint64_t) in.bytes[1] << 32;
+            a.mov ( x86::rdi, CTX );
+            a.mov ( x86::rsi, REGS );
+            a.mov ( x86::rdx, Imm( p1 ));
+            a.mov ( x86::rcx, Imm( p2 ));
+            a.call( Imm( (uint64_t)(uintptr_t) hjit_slow_why ));
+        }
         emit_call( a, L, ctx, handlers[k], ilc[k], off( ips[k] ), XRAW( k + 1 ), XRAW( k + 1 ),
                    false, false );
         a.jmp ( inst[k+1] );

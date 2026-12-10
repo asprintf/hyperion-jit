@@ -31,7 +31,7 @@
 extern "C" {
 #endif
 
-#define HJIT_TABLE_BITS        18     /* 256K slots, 8 MB per CPU     */
+#define HJIT_TABLE_BITS        20     /* 1M slots, 32 MB per CPU      */
 #define HJIT_TABLE_SIZE        (1u << HJIT_TABLE_BITS)
 #define HJIT_HOT_THRESHOLD     1000   /* default visits before compile*/
                                       /* (env HERCULES_JIT_HOT)       */
@@ -327,6 +327,36 @@ typedef struct HJIT_ENTRY
 }
 HJIT_ENTRY;
 
+/* Why hjit_run interprets (the run until the next branch counts    */
+/* under the reason of its first instruction)                        */
+enum
+{
+    HJIT_WHY_COLD,          /* heat counter below the threshold      */
+    HJIT_WHY_COLLIDE,       /* slot held by another, credited block  */
+    HJIT_WHY_CLAIM,         /* slot just taken over for this ip      */
+    HJIT_WHY_WARM,          /* slot ours, not hot enough to compile  */
+    HJIT_WHY_FAIL,          /* compile gave nothing                  */
+    HJIT_WHY_STALE,         /* block refused at entry, dropped       */
+    HJIT_WHY_COUNT
+};
+
+/* Why inline code fell back to the handler (env HERCULES_JIT_SLOWWHY */
+/* =1 at start: the fallback stubs then classify each fallback; the  */
+/* first check of emit_tlb that fails, in its order)                 */
+enum
+{
+    HJIT_SWHY_CROSS,        /* operand crosses a 4K page             */
+    HJIT_SWHY_ALET,         /* aea_ar = 0: AR mode, ALET not resolved*/
+    HJIT_SWHY_ASD,          /* TLB entry of another space, not common*/
+    HJIT_SWHY_KEY,          /* storage key mismatch, not fetch-ok    */
+    HJIT_SWHY_MISS,         /* page / TLB id not in the TLB entry    */
+    HJIT_SWHY_ACC,          /* entry lacks this kind of access       */
+    HJIT_SWHY_OTHER,        /* memory op, all TLB checks pass (key   */
+                            /* ref/change, overflow, overlap ...)    */
+    HJIT_SWHY_REG,          /* not a memory op (overflow etc.)       */
+    HJIT_SWHY_COUNT
+};
+
 typedef struct HJIT_STATS
 {
     uint64_t  compiled;       /* blocks compiled                     */
@@ -346,6 +376,10 @@ typedef struct HJIT_STATS
     uint64_t  block_runs;     /* block executions                    */
     uint64_t  block_insts;    /* instructions executed in blocks     */
     uint64_t  interp_insts;   /* instructions interpreted by hjit_run*/
+    uint64_t  interp_why [ HJIT_WHY_COUNT ];  /* ... by the reason the */
+    uint64_t  interp_runs[ HJIT_WHY_COUNT ];  /* run of interpreted    */
+                              /* instructions started (HJIT_WHY_xxx;   */
+                              /* runs: how many such runs)             */
     uint64_t  cc_dead;        /* compiled insts whose cc is not set  */
                               /* (overwritten unseen: stage 9)       */
     uint64_t  prof_runs;      /* HERCULES_JIT_REGPROF=1 only: block  */
@@ -356,6 +390,7 @@ typedef struct HJIT_STATS
     uint64_t  inlined;        /* instructions compiled inline        */
     uint64_t  inline_slow;    /* inline code fell back to handler    */
     uint64_t  inline_slow_op[ HJIT_MAX_OPS ];  /* ... by HJIT_OP_xxx */
+    uint64_t  slow_why[ HJIT_SWHY_COUNT ];     /* ... by HJIT_SWHY_xxx */
 }
 HJIT_STATS;
 
@@ -363,6 +398,7 @@ typedef struct HJIT_CTX
 {
     const void*  oct;         /* opcode table blocks were built for  */
     uint32_t     hot;         /* visits before compiling (< 0xFFFF)  */
+    uint32_t     slowwhy;     /* classify inline fallbacks (env)     */
     uint64_t     heat_clock;  /* instructions since the last decay   */
     void*        last_exit;   /* chainable exit the last block left  */
                               /* through (backend data) or NULL      */

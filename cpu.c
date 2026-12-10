@@ -229,10 +229,30 @@
               "lookups %"PRIu64" hit, %"PRIu64" missed\n",
               cpu, ctx->stats.links, ctx->stats.unlinks,
               ctx->stats.lookup_hits, ctx->stats.lookup_misses );
+      logmsg( "HJIT: CPU %02X: interpreted by reason (insts/runs):"
+              " cold %"PRIu64"/%"PRIu64", collide %"PRIu64"/%"PRIu64","
+              " claim %"PRIu64"/%"PRIu64", warm %"PRIu64"/%"PRIu64","
+              " fail %"PRIu64"/%"PRIu64", stale %"PRIu64"/%"PRIu64"\n",
+              cpu,
+              ctx->stats.interp_why[ HJIT_WHY_COLD    ], ctx->stats.interp_runs[ HJIT_WHY_COLD    ],
+              ctx->stats.interp_why[ HJIT_WHY_COLLIDE ], ctx->stats.interp_runs[ HJIT_WHY_COLLIDE ],
+              ctx->stats.interp_why[ HJIT_WHY_CLAIM   ], ctx->stats.interp_runs[ HJIT_WHY_CLAIM   ],
+              ctx->stats.interp_why[ HJIT_WHY_WARM    ], ctx->stats.interp_runs[ HJIT_WHY_WARM    ],
+              ctx->stats.interp_why[ HJIT_WHY_FAIL    ], ctx->stats.interp_runs[ HJIT_WHY_FAIL    ],
+              ctx->stats.interp_why[ HJIT_WHY_STALE   ], ctx->stats.interp_runs[ HJIT_WHY_STALE   ] );
       logmsg( "HJIT: CPU %02X: far branches %"PRIu64" in code, %"PRIu64" to instfetch\n",
               cpu, ctx->stats.far_branches, ctx->stats.far_slow );
       logmsg( "HJIT: CPU %02X: %"PRIu64" compiled insts with a dead cc (not computed)\n",
               cpu, ctx->stats.cc_dead );
+      if (ctx->slowwhy)
+          logmsg( "HJIT: CPU %02X: inline fallbacks by reason: cross %"PRIu64
+                  ", alet %"PRIu64", asd %"PRIu64", key %"PRIu64", miss %"PRIu64
+                  ", acc %"PRIu64", other-mem %"PRIu64", non-mem %"PRIu64"\n",
+                  cpu,
+                  ctx->stats.slow_why[ HJIT_SWHY_CROSS ], ctx->stats.slow_why[ HJIT_SWHY_ALET ],
+                  ctx->stats.slow_why[ HJIT_SWHY_ASD   ], ctx->stats.slow_why[ HJIT_SWHY_KEY  ],
+                  ctx->stats.slow_why[ HJIT_SWHY_MISS  ], ctx->stats.slow_why[ HJIT_SWHY_ACC  ],
+                  ctx->stats.slow_why[ HJIT_SWHY_OTHER ], ctx->stats.slow_why[ HJIT_SWHY_REG  ] );
       if (hjit_prof_on())
       {
           /* Register-use profile: which GRs inline code uses most,   */
@@ -2758,6 +2778,7 @@ static int ARCH_DEP( hjit_run )( REGS* regs, const INSTR_FUNC* oct,
 {
     int   n         = 0;
     int   ninterp   = 0;        /* (stats: counted here, added once) */
+    int   why       = HJIT_WHY_COLD;  /* (stats) see HJIT_WHY_xxx      */
     bool  candidate = true;     /* regs->ip is a possible block start */
 
     if (ctx->oct != (const void*) oct)
@@ -2787,7 +2808,11 @@ static int ARCH_DEP( hjit_run )( REGS* regs, const INSTR_FUNC* oct,
             if (*h != HJIT_HEAT_HOT)
             {
                 if (++*h < ctx->hot)
+                {
+                    why = HJIT_WHY_COLD;
+                    ctx->stats.interp_runs[ why ]++;
                     goto interpret;
+                }
                 *h = HJIT_HEAT_HOT;
             }
 
@@ -2801,6 +2826,7 @@ static int ARCH_DEP( hjit_run )( REGS* regs, const INSTR_FUNC* oct,
                 {
                     e->hits--;
                     ctx->stats.collisions++;
+                    why = HJIT_WHY_COLLIDE;
                 }
                 else
                 {
@@ -2809,6 +2835,7 @@ static int ARCH_DEP( hjit_run )( REGS* regs, const INSTR_FUNC* oct,
                     hjit_drop( ctx, e );
                     e->ip   = ip;
                     e->hits = 1;
+                    why = HJIT_WHY_CLAIM;
                 }
             }
             else if (e->fn)
@@ -2828,13 +2855,18 @@ static int ARCH_DEP( hjit_run )( REGS* regs, const INSTR_FUNC* oct,
                 }
                 ctx->stats.stale++;     /* first opcode changed (or  */
                 hjit_drop( ctx, e );    /* PER on at block entry)    */
+                why = HJIT_WHY_STALE;
             }
             else if (++e->hits >= HJIT_SLOT_THRESHOLD)
             {
                 ARCH_DEP( hjit_build )( regs, oct, ctx, e );
                 if (e->fn)
                     continue;           /* run it right away */
+                why = HJIT_WHY_FAIL;
             }
+            else
+                why = HJIT_WHY_WARM;
+            ctx->stats.interp_runs[ why ]++;
         }
 
 interpret:
@@ -2843,6 +2875,7 @@ interpret:
         ilc = ILC( ip[0] );
         EXECUTE_INSTRUCTION( oct, ip, regs );
         ninterp++;
+        ctx->stats.interp_why[ why ]++;
         n++;
         candidate = (regs->ip != ip + ilc);
     }
