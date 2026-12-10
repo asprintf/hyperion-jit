@@ -2517,6 +2517,24 @@ int     ix = TLBIX(addr);               /* TLB index                 */
         regs->tlb.acc[ix]        = ACC_READ;
         regs->tlb.main[ix]       = NEW_MAINADDR (regs, addr, apfra);
 
+        /* Also allow later stores through this entry when a store
+           would need no key update (change bit already on) and could
+           not be refused for any reason other than the access key:
+           no page / access-list protection (regs->dat.protect also
+           holds the SIE host's), no low-address protection (PSA),
+           no PER storage alteration. A store that hits must still
+           have key 0 or the entry's key (maddr_l, JIT), and SSKE /
+           PFMF purge the entry when the key or change bit changes.
+           Without this the first store after a read always missed. */
+        if (1
+            && (*regs->dat.storkey & STORKEY_CHANGE)
+            && !regs->dat.protect
+            && (addr >= PSA_SIZE || regs->dat.pvtaddr)
+#if defined( FEATURE_PER )
+            && !EN_IC_PER_SA( regs )
+#endif
+        )
+            regs->tlb.acc[ix] = ACC_READ | ACC_CHECK | ACC_WRITE;
     }
     else /* (acctype & (ACC_WRITE | ACC_CHECK)) */
     {
@@ -2540,7 +2558,12 @@ int     ix = TLBIX(addr);               /* TLB index                 */
         regs->tlb.skey[ix]    = ARCH_DEP( get_storekey_by_ptr )( regs->dat.storkey ) & STORKEY_KEY;
         regs->tlb.fetchok[ix] = (*regs->dat.storkey & STORKEY_FETCH) ? 0 : 1;
         regs->tlb.acc[ix]     = (addr >= PSA_SIZE || regs->dat.pvtaddr)
-                              ? (ACC_READ | ACC_CHECK | acctype)
+                              ? (ACC_READ | ACC_CHECK | acctype
+                                 /* an ACC_CHECK fill (MVC etc.): allow
+                                    plain stores too if the change bit
+                                    is on already (see the read case) */
+                                 | ((*regs->dat.storkey & STORKEY_CHANGE)
+                                    ? ACC_WRITE : 0))
                               :  ACC_READ;
         regs->tlb.main[ix]    = NEW_MAINADDR (regs, addr, apfra);
 

@@ -138,6 +138,7 @@ HJIT_LAYOUT;
 #define HJIT_ACC_WRITE         0x02                    /* ACC_WRITE      */
 #define HJIT_ACC_READ          0x04                    /* ACC_READ       */
 #define HJIT_ACC_CHECK         0x01                    /* ACC_CHECK      */
+#define HJIT_Z_PSA_SIZE        8192                    /* z/Arch PSA_SIZE */
 #define HJIT_SKEY_RC           0x06    /* STORKEY_REF | STORKEY_CHANGE   */
 
 /* Instructions the backend can generate inline (z/Arch mode only).  */
@@ -357,7 +358,13 @@ enum
     HJIT_SWHY_ASD,          /* TLB entry of another space, not common*/
     HJIT_SWHY_KEY,          /* storage key mismatch, not fetch-ok    */
     HJIT_SWHY_MISS,         /* page / TLB id not in the TLB entry    */
-    HJIT_SWHY_ACC,          /* entry lacks this kind of access       */
+    HJIT_SWHY_ACC,          /* entry lacks this kind of access: it   */
+                            /* is read-only (first store after a     */
+                            /* read fill, or PER storage alteration) */
+    HJIT_SWHY_ACCLAP,       /* ... store below z/Arch PSA_SIZE (8K): */
+                            /* dat.c never gives such entries write  */
+    HJIT_SWHY_ACCCHK,       /* ... store to an entry filled by an    */
+                            /* ACC_CHECK (MVC etc.): no write bit    */
     HJIT_SWHY_OTHER,        /* memory op, all TLB checks pass (key   */
                             /* ref/change, overflow, overlap ...)    */
     HJIT_SWHY_REG,          /* not a memory op (overflow etc.)       */

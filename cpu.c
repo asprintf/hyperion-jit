@@ -252,11 +252,13 @@
       if (ctx->slowwhy)
           logmsg( "HJIT: CPU %02X: inline fallbacks by reason: cross %"PRIu64
                   ", alet %"PRIu64", asd %"PRIu64", key %"PRIu64", miss %"PRIu64
-                  ", acc %"PRIu64", other-mem %"PRIu64", non-mem %"PRIu64"\n",
+                  ", acc-ro %"PRIu64", acc-lap %"PRIu64", acc-chk %"PRIu64
+                  ", other-mem %"PRIu64", non-mem %"PRIu64"\n",
                   cpu,
                   ctx->stats.slow_why[ HJIT_SWHY_CROSS ], ctx->stats.slow_why[ HJIT_SWHY_ALET ],
                   ctx->stats.slow_why[ HJIT_SWHY_ASD   ], ctx->stats.slow_why[ HJIT_SWHY_KEY  ],
                   ctx->stats.slow_why[ HJIT_SWHY_MISS  ], ctx->stats.slow_why[ HJIT_SWHY_ACC  ],
+                  ctx->stats.slow_why[ HJIT_SWHY_ACCLAP], ctx->stats.slow_why[ HJIT_SWHY_ACCCHK],
                   ctx->stats.slow_why[ HJIT_SWHY_OTHER ], ctx->stats.slow_why[ HJIT_SWHY_REG  ] );
       if (hjit_prof_on())
       {

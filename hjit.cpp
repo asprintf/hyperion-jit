@@ -1288,8 +1288,15 @@ int slow_tlb_why( const HJIT_LAYOUT& L, const unsigned char* regs,
     if (((ea & HJIT_Z_TLBID_PAGEMASK) | U32( L.off_tlbid )) != U64( L.off_tlb_vaddr + 8 * ix ))
         return HJIT_SWHY_MISS;
 
-    if (!(U8( L.off_tlb_acc + ix ) & acc))
+    const uint8_t have = U8( L.off_tlb_acc + ix );
+    if (!(have & acc))
+    {
+        if (acc != HJIT_ACC_READ && ea < HJIT_Z_PSA_SIZE)
+            return HJIT_SWHY_ACCLAP;
+        if (have & HJIT_ACC_CHECK)
+            return HJIT_SWHY_ACCCHK;
         return HJIT_SWHY_ACC;
+    }
 
     return -1;                  /* this operand would have hit */
 }
