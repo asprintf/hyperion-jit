@@ -38,8 +38,9 @@ extern "C" {
 #define HJIT_HEAT_BITS         16     /* visit counters: 64K x U16,   */
 #define HJIT_HEAT_SIZE         (1u << HJIT_HEAT_BITS) /* 128 KB: cache*/
 #define HJIT_HEAT_HOT          0xFFFF /* counter value: bucket is hot */
-#define HJIT_HEAT_DECAY        (1u << 24) /* halve counters after     */
-                                      /* this many instructions       */
+#define HJIT_HEAT_DECAY_BITS   24     /* halve counters after 2^this  */
+                                      /* instructions (default; env   */
+                                      /* HERCULES_JIT_DECAY = bits)   */
 #define HJIT_SLOT_THRESHOLD    16     /* 2nd count in the block table */
                                       /* once the heat bucket is hot  */
 #define HJIT_CREDIT_INIT       8      /* a compiled block survives    */
@@ -140,6 +141,7 @@ HJIT_LAYOUT;
 #define HJIT_ACC_CHECK         0x01                    /* ACC_CHECK      */
 #define HJIT_Z_PSA_SIZE        8192                    /* z/Arch PSA_SIZE */
 #define HJIT_SKEY_RC           0x06    /* STORKEY_REF | STORKEY_CHANGE   */
+#define HJIT_SKEY_CHANGE       0x02    /* STORKEY_CHANGE                 */
 
 /* Instructions the backend can generate inline (z/Arch mode only).  */
 /* Anything unusual (PER on, page crossing, TLB miss, AEA not set    */
@@ -359,8 +361,11 @@ enum
     HJIT_SWHY_KEY,          /* storage key mismatch, not fetch-ok    */
     HJIT_SWHY_MISS,         /* page / TLB id not in the TLB entry    */
     HJIT_SWHY_ACC,          /* entry lacks this kind of access: it   */
-                            /* is read-only (first store after a     */
-                            /* read fill, or PER storage alteration) */
+                            /* is read-only though the change bit is */
+                            /* on (protection, PER storage alteration*/
+                            /* or the key changed since the fill)    */
+    HJIT_SWHY_ACCCLEAN,     /* ... read-only, change bit off: first  */
+                            /* store to a clean page (inherent)      */
     HJIT_SWHY_ACCLAP,       /* ... store below z/Arch PSA_SIZE (8K): */
                             /* dat.c never gives such entries write  */
     HJIT_SWHY_ACCCHK,       /* ... store to an entry filled by an    */
@@ -414,6 +419,7 @@ typedef struct HJIT_CTX
     uint32_t     hot;         /* visits before compiling (< 0xFFFF)  */
     uint32_t     slowwhy;     /* classify inline fallbacks (env)     */
     uint64_t     heat_clock;  /* instructions since the last decay   */
+    uint64_t     heat_decay;  /* decay after this many instructions  */
     void*        last_exit;   /* chainable exit the last block left  */
                               /* through (backend data) or NULL      */
     int        (*enter)( void* regs, int budget, HJIT_BLOCK fn );

@@ -1295,6 +1295,10 @@ int slow_tlb_why( const HJIT_LAYOUT& L, const unsigned char* regs,
             return HJIT_SWHY_ACCLAP;
         if (have & HJIT_ACC_CHECK)
             return HJIT_SWHY_ACCCHK;
+        const unsigned char* sk;
+        std::memcpy( &sk, regs + L.off_tlb_storkey + sizeof( sk ) * ix, sizeof( sk ));
+        if (sk && !(*sk & HJIT_SKEY_CHANGE))
+            return HJIT_SWHY_ACCCLEAN;
         return HJIT_SWHY_ACC;
     }
 
@@ -2114,6 +2118,7 @@ extern "C" HJIT_CTX* hjit_create( const HJIT_LAYOUT* layout )
     {
         const char* sw = std::getenv( "HERCULES_JIT_SLOWWHY" );
         ctx->slowwhy = (sw && *sw && *sw != '0') ? 1 : 0;
+        ctx->heat_decay = (uint64_t) 1 << HJIT_HEAT_DECAY_BITS;
     }
     if (!gen_glue( ctx ))
     {

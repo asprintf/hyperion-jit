@@ -200,10 +200,15 @@
       {
           const char* hot = getenv( "HERCULES_JIT_HOT" );
           ctx->hot = (hot && atoi( hot ) > 0) ? (U32) atoi( hot ) : HJIT_HOT_THRESHOLD;
+          const char* dec = getenv( "HERCULES_JIT_DECAY" );
+          int         db  = dec ? atoi( dec ) : 0;
+          if (db < 16 || db > 40)
+              db = HJIT_HEAT_DECAY_BITS;
           if (ctx->hot >= HJIT_HEAT_HOT)
               ctx->hot = HJIT_HEAT_HOT - 1;
-          logmsg( "HJIT: experimental JIT enabled on CPU %02X%s, hot after %u\n",
-                  regs->cpuad, layout.inline_ok ? " (inline ops)" : "", ctx->hot );
+          ctx->heat_decay = (U64) 1 << db;
+          logmsg( "HJIT: experimental JIT enabled on CPU %02X%s, hot after %u, decay 2^%d\n",
+                  regs->cpuad, layout.inline_ok ? " (inline ops)" : "", ctx->hot, db );
       }
       else
           logmsg( "HJIT: CPU %02X: JIT init failed, interpreting\n", regs->cpuad );
@@ -252,12 +257,13 @@
       if (ctx->slowwhy)
           logmsg( "HJIT: CPU %02X: inline fallbacks by reason: cross %"PRIu64
                   ", alet %"PRIu64", asd %"PRIu64", key %"PRIu64", miss %"PRIu64
-                  ", acc-ro %"PRIu64", acc-lap %"PRIu64", acc-chk %"PRIu64
+                  ", acc-ro %"PRIu64", acc-clean %"PRIu64", acc-lap %"PRIu64", acc-chk %"PRIu64
                   ", other-mem %"PRIu64", non-mem %"PRIu64"\n",
                   cpu,
                   ctx->stats.slow_why[ HJIT_SWHY_CROSS ], ctx->stats.slow_why[ HJIT_SWHY_ALET ],
                   ctx->stats.slow_why[ HJIT_SWHY_ASD   ], ctx->stats.slow_why[ HJIT_SWHY_KEY  ],
                   ctx->stats.slow_why[ HJIT_SWHY_MISS  ], ctx->stats.slow_why[ HJIT_SWHY_ACC  ],
+                  ctx->stats.slow_why[ HJIT_SWHY_ACCCLEAN ],
                   ctx->stats.slow_why[ HJIT_SWHY_ACCLAP], ctx->stats.slow_why[ HJIT_SWHY_ACCCHK],
                   ctx->stats.slow_why[ HJIT_SWHY_OTHER ], ctx->stats.slow_why[ HJIT_SWHY_REG  ] );
       if (hjit_prof_on())
@@ -2887,7 +2893,7 @@ interpret:
         candidate = (regs->ip != ip + ilc);
     }
     ctx->stats.interp_insts += (U64) ninterp;
-    if ((ctx->heat_clock += (U64) n) >= HJIT_HEAT_DECAY)
+    if ((ctx->heat_clock += (U64) n) >= ctx->heat_decay)
         hjit_decay( ctx );
     return n;
 }
