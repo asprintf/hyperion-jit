@@ -1996,6 +1996,8 @@ void ARCH_DEP( do_invalidate_tlb )( REGS* regs, BYTE mask )
 int  i;
 
     INVALIDATE_AIA( regs );
+    if (!(mask & ACC_WRITE))        /* no stores: no store upgrade */
+        mask &= ~TLB_WUPG;
     if (mask == 0)
         memset( &regs->tlb.acc, 0, TLBN );
     else
@@ -2535,6 +2537,19 @@ int     ix = TLBIX(addr);               /* TLB index                 */
 #endif
         )
             regs->tlb.acc[ix] = ACC_READ | ACC_CHECK | ACC_WRITE;
+
+        /* Otherwise a later store may still be granted by maddr_l
+           without a translation (it sets the change bit; LAP is
+           checked there per address) if nothing but the key, the
+           change bit or LAP stands in the way */
+        if (1
+            && !regs->dat.protect
+            && !SIE_MODE( regs )
+#if defined( FEATURE_PER )
+            && !EN_IC_PER_SA( regs )
+#endif
+        )
+            regs->tlb.acc[ix] |= TLB_WUPG;
     }
     else /* (acctype & (ACC_WRITE | ACC_CHECK)) */
     {
@@ -2565,6 +2580,9 @@ int     ix = TLBIX(addr);               /* TLB index                 */
                                  | ((*regs->dat.storkey & STORKEY_CHANGE)
                                     ? ACC_WRITE : 0))
                               :  ACC_READ;
+        /* (see the read case; the PER code below drops it again) */
+        if (!SIE_MODE( regs ))
+            regs->tlb.acc[ix] |= TLB_WUPG;
         regs->tlb.main[ix]    = NEW_MAINADDR (regs, addr, apfra);
 
 #if defined( FEATURE_PER )

@@ -370,6 +370,15 @@
 #define ACC_CHECK          0x0001          /* Possible storage update*/
 #define ACC_WRITE          0x0002          /* Storage update         */
 #define ACC_READ           0x0004          /* Storage read           */
+#define TLB_WUPG           0x0008          /* tlb.acc only, never an
+                                              acctype: maddr_l may
+                                              grant a store through
+                                              this read-only entry
+                                              without a translation
+                                              (no page / access-list
+                                              protection, no PER SA,
+                                              not SIE; LAP is checked
+                                              per address there)     */
 
 /*-------------------------------------------------------------------*/
 /*        Storage access bits used by other dat.h routines           */

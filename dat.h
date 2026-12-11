@@ -364,6 +364,44 @@ inline BYTE* ARCH_DEP( maddr_l )
 
                         maddr = MAINADDR( regs->tlb.main[tlbix], addr );
                     }
+                    /* A store through a read-only entry that a store
+                       could not be refused by except for low-address
+                       protection (TLB_WUPG, see logical_to_main_l):
+                       the key matched above, so do what a translation
+                       would do instead of one */
+                    else if (1
+                        && (acctype == ACC_WRITE || acctype == ACC_CHECK)
+                        && (regs->tlb.acc[ tlbix ] & TLB_WUPG)
+                        && !regs->sie_active
+                    )
+                    {
+#if defined( FEATURE_001_ZARCH_INSTALLED_FACILITY )
+                        const bool low = !(addr & 0xFFFFFFFFFFFFEE00ULL);
+#else
+                        const bool low = addr <= 511;
+#endif
+                        /* LAP-able location with LAP on: a private
+                           space is not known here, so translate */
+                        if (!low || !(regs->CR(0) & CR0_LOW_PROT))
+                        {
+                            BYTE* sk = regs->tlb.storkey[ tlbix ];
+
+                            if ((acctype & ACC_WRITE)
+                             && (*sk & (STORKEY_REF | STORKEY_CHANGE)) != (STORKEY_REF | STORKEY_CHANGE))
+                                ARCH_DEP( or_storage_key_by_ptr )( sk, STORKEY_REF | STORKEY_CHANGE );
+                            if (acctype & ACC_CHECK)
+                                regs->dat.storkey = sk;
+
+                            /* The entry itself may allow stores from
+                               now on unless its page holds LAP-able
+                               locations (z/Arch PSA: 8K) */
+                            if (addr >= PSA_SIZE)
+                                regs->tlb.acc[ tlbix ] |= ACC_READ | ACC_CHECK | acctype
+                                    | ((*sk & STORKEY_CHANGE) ? ACC_WRITE : 0);
+
+                            maddr = MAINADDR( regs->tlb.main[tlbix], addr );
+                        }
+                    }
                 }
             }
         }
